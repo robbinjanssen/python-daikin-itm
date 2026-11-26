@@ -146,7 +146,7 @@ async def test_setpoint_out_of_range(itm: FakeITM) -> None:
     """A setpoint outside the unit's range is refused, with the range it accepts."""
     with pytest.raises(SetpointOutOfRange) as err:
         await FakeClient(itm).set_setpoint("1:1-04", 30)
-    assert err.value.allowed == (19, 20, 21, 22, 23, 24, 25, 26, 27)
+    assert err.value.allowed == tuple(round(19 + n / 10, 1) for n in range(81))
     assert (err.value.unit, err.value.value) == ("1:1-04", 30)
     assert isinstance(err.value, ItmCommandError)
     assert itm.session is None
@@ -160,7 +160,7 @@ async def test_setpoint_range_is_checked_as_read_while_writing(itm: FakeITM) -> 
     itm.units[1].setpoint = 22
     with pytest.raises(SetpointOutOfRange) as err:
         await client.set_setpoint("1:1-04", 20)
-    assert err.value.allowed == (21, 22, 23, 24)
+    assert (err.value.allowed[0], err.value.allowed[-1]) == (21, 24)
 
 
 async def test_unknown_unit(itm: FakeITM) -> None:

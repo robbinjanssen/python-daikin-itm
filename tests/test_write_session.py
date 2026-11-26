@@ -218,10 +218,10 @@ class Gated(FakeClient):
         super().__init__(itm, **kw)
         self.gate = asyncio.Event()
 
-    async def fetch_unit(self, name: str) -> Unit:
+    async def fetch_unit(self, name: str, **kwargs: Any) -> Unit:
         """Read a unit once the gate is open."""
         await self.gate.wait()
-        return await super().fetch_unit(name)
+        return await super().fetch_unit(name, **kwargs)
 
 
 async def test_other_client_waits_for_the_whole_check(itm: FakeITM) -> None:
@@ -294,9 +294,9 @@ async def test_change_by_another_client_shows(itm: FakeITM) -> None:
     class Overruled(FakeClient):
         """Another account sets the unit's setpoint before each check."""
 
-        async def fetch_unit(self, name: str) -> Unit:
+        async def fetch_unit(self, name: str, **kwargs: Any) -> Unit:
             itm.units[1].setpoint = 25
-            return await super().fetch_unit(name)
+            return await super().fetch_unit(name, **kwargs)
 
     c = Overruled(itm, confirm_timeout=0.05)
     with pytest.raises(ItmCommandError, match="setpoint=25"):

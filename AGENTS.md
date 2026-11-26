@@ -285,14 +285,28 @@ changing it.
   read back only as the iTM sends it.
 - **Setpoints are ignored while a unit is stopped** on the operation panel, so
   `set_setpoint` refuses them by default. The settings dialog's setpoint (part
-  20 checkbox, 21 text, 23 "change" button opening a NUMBER dialog of kind 2
+  19 checkbox, 21 text, 23 "change" button opening a NUMBER dialog of kind 2
   whose range follows the unit's setpoint limit) is kept while the unit is
   stopped and shown on the panel some 3-4 s later (seen on a real iTM in heating
   and cooling, running and stopped; with a mode picked in the same dialog its
   range follows the new mode): `set_setpoint(...,
-  when_stopped="dialog")` and `apply(..., setpoint=...)` use it, checked by the
-  panel's setpoint as any unit write. Setpoints are whole degrees in every
-  reading so far, so the API stays int.
+  when_stopped="dialog")` and `apply(..., setpoint=...)` use it.
+- **Setpoints have tenths of a degree** (seen on a real iTM: a decimal written
+  through the dialog and read back). The panel's combo offers whole degrees and
+  shows the whole degree below the setpoint (20 for 20.5 and 20.7, seen on a
+  real iTM); the dialog's number
+  input opens with the exact value (`data[4]` + `data[5]`/1000) and takes steps
+  of 0.1 (step code 2 in `data[10]`); the list view shows the exact text. So
+  `Unit.setpoint` is a float, exact from the list view and
+  `fetch_unit(exact_setpoint=True)` (`read_dialog_setpoint`: open, tick, input,
+  cancel both). `set_setpoint` takes the panel only for a whole value it offers
+  on a running unit whose panel shows another one; everything else goes through
+  the dialog (`set_dialog_setpoint` leaves out, and unticks, a value the input
+  opens with; it refuses one off the range or step with `SetpointOutOfRange`,
+  never rounds). A check of a write through the dialog reads exactly: `_Shows`
+  carries `exact` (set by the write once it knows its way), `_read_shown` and
+  `_confirm` read with `exact_setpoint` then, and `_seen` drops such a check
+  only for an exact read. Zone setpoints stay whole degrees (decimals refused).
 - **Changes take 3-8 s to reach a unit** over the Daikin bus. Each write is
   confirmed by reads every `confirm_interval` until `confirm_timeout`
   (`_confirm`, `_confirm_zone`, `fetch_unit_settings`), in the write's login. Writes to a
@@ -452,7 +466,10 @@ changing it.
   `read_only` stay complete. In the unit's settings dialog a setting is only
   changed when its checkbox is ticked first; the limit values are entered in a
   NUMBER dialog whose `data[2]` says how to answer it (0 int, 1 float, 2 °C as
-  [whole, thousandths]) and `data[6..9]` its range.
+  [whole, thousandths]), `data[4..5]` the value it opens with, `data[6..9]` its
+  range and `data[10]` its step code (`NUMBER_STEPS`; the web UI refuses a
+  value off the step, and so does `answer_number(..., step=True)`, used for
+  the limits).
 - **Never click a button the iTM reports disabled** (`ENABLED 0`). Its web
   server doesn't guard against it: the request never gets an answer, the TCP
   connection dies after some 20 s and the session is lost (seen on firmware

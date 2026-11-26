@@ -246,7 +246,10 @@ READS: dict[str, tuple[Read, ...]] = {
         Read(_with_dealer_functions, kwargs={"details": True}),
     ),
     "fetch_thermostat_status": (Read(), Read(args=(["1:1-04"],))),
-    "fetch_unit": (Read(args=("1:1-04",)),),
+    "fetch_unit": (
+        Read(args=("1:1-04",)),
+        Read(args=("1:1-04",), kwargs={"exact_setpoint": True}),
+    ),
     "fetch_unit_settings": (Read(args=("1:1-09",)),),
     "fetch_units": (Read(), Read(kwargs={"view": "list"}, ends_session=True)),
     "fetch_web_user_screens": (Read(FakeUsersITM, ("viewer",)),),

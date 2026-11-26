@@ -187,6 +187,15 @@ def test_setpoint(itm: FakeITM, capsys: pytest.CaptureFixture[str]) -> None:
     assert itm.units[1].setpoint == 22
 
 
+def test_decimal_setpoint(itm: FakeITM, capsys: pytest.CaptureFixture[str]) -> None:
+    """A decimal setpoint goes through the dialog; the status lists it exactly."""
+    run("setpoint", "1:1-04", "21.5")
+    assert capsys.readouterr().out == "1:1-04: setpoint now 21.5\n"
+    assert itm.units[1].setpoint == 21.5
+    run("status", "--view", "list")
+    assert "21.5" in capsys.readouterr().out
+
+
 def test_setpoint_when_stopped(
     itm: FakeITM, capsys: pytest.CaptureFixture[str]
 ) -> None:

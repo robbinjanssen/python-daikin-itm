@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from typing import TYPE_CHECKING, Any, cast
 
 from .fake_itm_base import (
@@ -30,6 +31,18 @@ from .fake_itm_base import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+def _setpoint_index(u: FakeUnit) -> int:
+    """Return the panel's pick: the whole degree of the setpoint (20 for 20.5)."""
+    whole = math.floor(u.setpoint)
+    return u.setpoint_range.index(whole) if whole in u.setpoint_range else -1
+
+
+def _thousandths(value: float) -> list[int]:
+    """Return a number input's value as the iTM sends it: whole, thousandths."""
+    whole = math.floor(value)
+    return [whole, round((value - whole) * 1000)]
 
 
 class PanelMixin(FakeITMBase):
@@ -454,8 +467,10 @@ class PanelMixin(FakeITMBase):
             return [("UPDATE", 7, [], [])]
         if part in {67, 71, 77, 81}:
             d["number_for"] = part
-            low, high = (16, 32)
-            data = [70, 6, 2, "Setting", 20, 0, low, 0, high, 0, 2, 1, *["x"] * 11]
+            u = self._item()
+            limit = u.cool_limit if part in {67, 71} else u.heat_limit
+            current = _thousandths(limit[2] if part in {67, 77} else limit[1])
+            data = [70, 6, 2, "Setting", *current, 16, 0, 32, 0, 2, 1, *["x"] * 11]
             return [("DLG_OPEN", 7, data, [])]
         if part == 70 and "number_for" in d:
             target = d.pop("number_for")
@@ -483,10 +498,13 @@ class PanelMixin(FakeITMBase):
                 raise RuntimeError(msg)
             u = self._item()
             low, high = min(u.setpoint_range), max(u.setpoint_range)
-            data = [32, 6, 2, "Setpoint", u.setpoint, 0, low, 0, high, 0, 2, 0]
+            current = _thousandths(u.setpoint)
+            step = u.setpoint_step
+            data = [32, 6, 2, "Setpoint", *current, low, 0, high, 0, step, 0]
             return [("DLG_OPEN", 7, [*data, *["x"] * 11], [])]
         if event == 1:
-            d.setdefault("unit", {})["setpoint"] = ev["array"][0]
+            value = round(ev["array"][0] + ev["array"][1] / 1000, 3)
+            d.setdefault("unit", {})["setpoint"] = value
         return [("DLG_CLOSE", 7, [32, 6], [])]
 
     @staticmethod
@@ -692,7 +710,7 @@ class PanelMixin(FakeITMBase):
                 (9, "COMBO_STRS"): POWER_OPTIONS,
                 (9, "SINGLE_SELIDX"): 0 if item.running else item.setback or 3,
                 (11, "COMBO_NUMS"): list(item.setpoint_range),
-                (11, "SINGLE_SELIDX"): item.setpoint_range.index(item.setpoint),
+                (11, "SINGLE_SELIDX"): _setpoint_index(item),
                 (14, "ICONID"): item.fan_icon or 3011,
                 (2, "VISIBLED"): 0,
                 (19, "VISIBLED"): 0,
@@ -708,7 +726,7 @@ class PanelMixin(FakeITMBase):
                 (9, "COMBO_STRS"): POWER_OPTIONS,
                 (9, "SINGLE_SELIDX"): 0 if running else first.setback or 3,
                 (11, "COMBO_NUMS"): list(first.setpoint_range),
-                (11, "SINGLE_SELIDX"): first.setpoint_range.index(first.setpoint),
+                (11, "SINGLE_SELIDX"): _setpoint_index(first),
                 (14, "ICONID"): first.fan_icon or 3011,
                 (4, "VISIBLED"): 0,
                 (5, "VISIBLED"): 0,
