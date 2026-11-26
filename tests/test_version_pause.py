@@ -206,10 +206,10 @@ class PausedWhileChecking(FakeClient):
         self.bodies.append(body)
         return await super()._post(body)
 
-    async def fetch_unit(self, name: str) -> Unit:
+    async def fetch_unit(self, name: str, **kwargs: Any) -> Unit:
         """Pause writes, then read the unit."""
         self._version_changed(WEB_VERSION, NEW)
-        unit = await super().fetch_unit(name)
+        unit = await super().fetch_unit(name, **kwargs)
         self.read = len(self.bodies)
         return unit
 

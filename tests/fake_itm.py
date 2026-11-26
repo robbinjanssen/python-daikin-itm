@@ -12,6 +12,10 @@
   stopped; with ``latency_logins`` a change reaches the unit only after that many
   further logins or POLLING events; ``change_elsewhere`` sends another client's
   change that way
+- setpoints have decimals: the panel offers and shows whole degrees (the one
+  below, as the real panel does at 20.5 and 20.7), the list view
+  and the settings dialog's number inputs (setpoint and limits, step code
+  ``FakeUnit.setpoint_step``, 0.1) the exact value
 - the session ends after ``idle_timeout`` seconds without a request (by ``clock``);
   any request, a POLLING too, keeps it alive
 - with ``sticky_picks`` a pick a unit didn't take stays on the client's panel

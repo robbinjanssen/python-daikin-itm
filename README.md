@@ -43,6 +43,27 @@ pip install python-daikin-itm
 
 Changes in behaviour since the previous release:
 
+- **Setpoints have decimals.** The iTM keeps setpoints in tenths of a degree
+  (its settings dialog's number input takes steps of 0.1 °C; seen on a real
+  iTM), while its operation panel offers and shows whole degrees only.
+  `Unit.setpoint` is now a `float` (was `int`): exact from the list view
+  (which no longer cuts it to a whole degree) and from
+  `fetch_unit(name, exact_setpoint=True)` (new), the panel's whole degree from
+  the icon view (20 for a unit at 20.5, as before). `set_setpoint` and
+  `apply(setpoint=...)` take a `float` and write a decimal through the
+  settings dialog; `set_setpoint` still sends a whole value through the panel,
+  except where the panel can't tell it from the unit's (see
+  [Setpoints](#setpoints)), and `apply` always uses the dialog. A value
+  between two of the dialog's steps raises `SetpointOutOfRange` instead of
+  being rounded, as does a setpoint limit between two steps (`ItmCommandError`).
+  `SetpointOutOfRange` for a unit now carries the dialog's range in its steps
+  (`allowed` as floats, new `step`) instead of the panel's whole degrees, also
+  for a whole value outside the panel's range (that goes through the dialog
+  now). A type checker may flag code that took `Unit.setpoint`, the
+  `set_setpoint` value or `SetpointOutOfRange.allowed` for an `int`; a subclass
+  that overrides `fetch_unit` needs the new keyword. `itm setpoint` takes
+  decimals. A zone's panel takes whole degrees only, so `set_zone_setpoint`
+  (and `itm control-zone --setpoint`) refuses a decimal (`NotOffered`).
 - **A dry run needs the same opt-in as the write.** A dry run of an experimental
   write, or of a write behind its own allowance (`allow_service_change`,
   `allow_network_change`, `allow_remote_change`, `allow_restart`,
@@ -92,8 +113,8 @@ name.
 | `power` | string | The raw on/off option as the iTM shows it, e.g. `Start`, `Stop` or a setback option. `None` when unknown. |
 | `running` | boolean | `True` when the unit is started; setback counts as not running. `None` when unknown. |
 | `state_icon` | integer | The raw state icon value of the unit. |
-| `setpoint` | integer | The current setpoint in °C. |
-| `setpoint_range` | tuple | The setpoints the unit accepts, in °C. |
+| `setpoint` | float | The current setpoint in °C. The operation panel shows whole degrees only (20 for a unit at 20.5), so the icon view gives the panel's whole degree; the list view and `fetch_unit(name, exact_setpoint=True)` give the exact one (see [Setpoints](#setpoints)). |
+| `setpoint_range` | tuple | The whole degrees the operation panel offers, in °C. The settings dialog takes the range in steps of 0.1 (see `set_setpoint`). |
 | `room_temperature` | float | The room temperature in °C, `None` when the unit doesn't report one. |
 | `mode` | string | The normalized operation mode (see below), `None` when unknown. |
 | `mode_label` | string | The operation mode as the iTM shows it (localized). |
@@ -318,7 +339,7 @@ read-back:
 
 | Method | Changes |
 | :----- | :------ |
-| `set_unit_settings(unit, *, start_stop_lock=None, mode_lock=None, setpoint_lock=None, overtime=None, cool_limit=None, heat_limit=None, confirm=True)` | The wall remote locks (`RemoteLock`), the unit's overtime timer and its cooling/heating setpoint limits (`TempLimit`; min/max are entered in the iTM's number input). Read back with `fetch_unit_settings`, inside the unit's lock; with `confirm=False` it returns `None` and the next write to the unit waits for the change. Settings the dialog already shows are left alone and checked (with `confirm=False` in the background); when it shows them all nothing is written (see [Writes that change nothing](#writes-that-change-nothing)). |
+| `set_unit_settings(unit, *, start_stop_lock=None, mode_lock=None, setpoint_lock=None, overtime=None, cool_limit=None, heat_limit=None, confirm=True)` | The wall remote locks (`RemoteLock`), the unit's overtime timer and its cooling/heating setpoint limits (`TempLimit`; min/max are entered in the iTM's number input, decimals in its steps: 0.1 °C as seen, a value between two steps raises `ItmCommandError` before anything is saved). Read back with `fetch_unit_settings`, inside the unit's lock; with `confirm=False` it returns `None` and the next write to the unit waits for the change. Settings the dialog already shows are left alone and checked (with `confirm=False` in the background); when it shows them all nothing is written (see [Writes that change nothing](#writes-that-change-nothing)). |
 | `set_power_state(unit, state, *, confirm=True)` | `PowerState.ON`, `OFF`, `SETBACK_LOW` or `SETBACK_HIGH` through the operation panel. |
 | `set_unit_settings(unit, *, airflow_direction=…, ventilation_mode=…, ventilation_amount=…, reset_filter_sign=False, reset_dust_alarm=False, force_dust_alarm_reset=False)` | Also through the settings dialog: the airflow direction (`position_0`..`position_4`, `swing`, on units that offer it), a ventilation unit's mode and air volume (by the labels it lists), and resetting a filter sign or dust alarm (offered only while it shows). |
 | `set_unit_settings(unit, *, low_noise=…, outdoor_low_noise=…, capacity=…, reheat=…, leaving_water_cool=…, leaving_water_heat=…, storage_water=…, output_repeat=…, output_repeat_interval=…, analog_output=…, multistate_output=…)` | The optional settings in `UnitSettings`: options by label or value, numbers through the iTM's number input. One the unit doesn't offer is refused before anything in the dialog is clicked (not validated on a real iTM yet). |
@@ -337,7 +358,7 @@ afterwards).
 | `thermo_on` | boolean | Whether the thermostat is calling for heating or cooling (`None` when not shown). |
 | `r32_alarm` | boolean | The R32 refrigerant alarm (`None` when not shown). |
 | `remote_locks` | `RemoteLocks` | The wall remote locks, see above. |
-| `cool_limit`, `heat_limit` | `TempLimit` | The setpoint limits: `enabled`, `minimum`, `maximum`. |
+| `cool_limit`, `heat_limit` | `TempLimit` | The setpoint limits: `enabled`, `minimum`, `maximum` (°C, with decimals as the dialog shows them). |
 | `overtime` | boolean | Whether the overtime timer is on for the unit. |
 | `flags` | dict | Every `<key> [<value>]` status line of the Details screen, as shown. |
 | `tabs` | tuple | The names of the settings dialog's tabs the unit gets. |
@@ -492,8 +513,8 @@ A few settings are attributes, which may be changed on a client at any time:
 
 | Method | Description |
 | :----- | :---------- |
-| `fetch_units(*, view="icons")` | Read every unit in the zone path, returns `dict[str, Unit]` by name. `view="icons"` reads each unit's operation panel (one request per unit); `view="list"` reads the zone's list view, one request for all units, with the extra fields described under [Unit](#unit) but without `power` and `setpoint_range`. A zone holding units of more than one kind (seen: indoor and ventilation units) gets only a short list from the iTM (name, status, type, error code), which raises `ProtocolError` with a hint to use `view="icons"`; a zone holding only analog inputs gets a list of five columns, which raises `ProtocolError` with a hint to use `fetch_analog_values()`. |
-| `fetch_unit(name)` | Read a single unit (cheaper than `fetch_units()`). |
+| `fetch_units(*, view="icons")` | Read every unit in the zone path, returns `dict[str, Unit]` by name. `view="icons"` reads each unit's operation panel (one request per unit), the setpoint in whole degrees; `view="list"` reads the zone's list view, one request for all units, with the exact setpoint and the extra fields described under [Unit](#unit) but without `power` and `setpoint_range`. A zone holding units of more than one kind (seen: indoor and ventilation units) gets only a short list from the iTM (name, status, type, error code), which raises `ProtocolError` with a hint to use `view="icons"`; a zone holding only analog inputs gets a list of five columns, which raises `ProtocolError` with a hint to use `fetch_analog_values()`. |
+| `fetch_unit(name, *, exact_setpoint=False)` | Read a single unit (cheaper than `fetch_units()`). With `exact_setpoint=True` the setpoint is read from the unit's settings dialog instead of the panel's whole degrees: the setpoint ticked and its number input opened, then both cancelled (nothing saved), five requests more. |
 | `fetch_points(*, details=False, thermostat=False)` | Read every point in the zone path, whatever its kind: `Unit`s for indoor and ventilation units, [`AnalogPoint`](#analogpoint)s for analog inputs; with `details=True` also each analog point's Details screen. Returns `Points`: a `dict[str, Point]` as before, with `indicators` (the main menu bar's `ItmIndicators` as the walk left it, no request of its own) and `thermostat`. `thermostat` names the units to read the thermostat status of in the same walk, or `True` for the units `fetch_thermostat_status()` reads by default: each one's Details screen while it is selected anyway, two requests per unit instead of three; the result is in `Points.thermostat` (`dict[str, bool \| None]`, empty when not asked). A string, a zone or a name not in the zone raises `ItmCommandError`. `Points` compare their `thermostat` and `indicators` too when both sides are `Points`. The thermostat in the walk gave the same result alone and in a shared session with one login on a real iTM. |
 | `fetch_analog_values()` | The present value of every analog input in the zone path, as `dict[str, AnalogPoint]` with `name`, `value` and `unit` (`state_icon` and `alarm` are `None`: use `fetch_points` for them, and merge by name). One request for the whole zone, read from its list view, so the zone must hold only analog inputs (else `ProtocolError`). Unlike the units' list view it keeps a shared or kept session: on one real iTM, the analog values, the points and the analog values again inside a shared and a kept session took one login and gave what they give alone. |
 | `fetch_error_information()` | Read the [error information](#errorinformation) the iTM shows while a unit has an error, or `None` when it shows none. |
@@ -502,8 +523,8 @@ A few settings are attributes, which may be changed on a client at any time:
 | `fetch_thermostat_status(names=None)` | Whether each unit's thermostat is calling for heating or cooling, as `dict[str, bool \| None]`: one session, each unit selected and its Details screen read (`None` for a unit that shows no thermostat status). When `names` is `None`, every point of the zone except its zones, ventilation units and analog inputs (so also an icon this client doesn't know); a zone name, or a string instead of a list, raises `ItmCommandError`, and an empty list returns `{}` without logging in. About three requests per unit (about 0.12 s per unit, measured with a scratch script on a real iTM); the caller decides which units are worth reading. Tested against the simulated iTM only. |
 | `fetch_capabilities()` | Read every unit's identity and the modes and fan control it offers, returns `dict[str, Capabilities]`. This costs five requests per unit (select, Details open and close, settings open and cancel), so do it once rather than on every poll, and keep it across restarts with `Capabilities.to_dict()` and `from_dict()`. |
 | `list_zones(path=())` | The names of the zones and units at a path, for discovery: `list_zones()` for the top level, `list_zones(("Building",))` for what's inside `Building`. |
-| `set_setpoint(unit, value, *, confirm=True, when_stopped="refuse")` | Change a unit's setpoint, whole degrees. A running unit takes it from the operation panel; a value outside `setpoint_range` raises `SetpointOutOfRange`. The iTM ignores the panel's setpoint while the unit is stopped, so that is refused (`UnitStopped`) by default; with `when_stopped="dialog"` it goes through the unit's settings dialog instead, which the iTM keeps while the unit is stopped and uses when it starts. The dialog's number input has its own range, which follows the unit's setpoint limit (seen: the heating limit's own range while that limit is on, 16-32 with it off); a value outside it raises `SetpointOutOfRange` before anything is saved. Validated on a real iTM in heating and cooling (the panel showed the new setpoint after 3-4 s, running and stopped). |
-| `apply(unit, *, power=None, mode=None, fan_speed=None, confirm=True, setpoint=None, when_stopped="refuse")` | Change power, mode, fan speed and/or setpoint in one write, through the settings dialog. The request is compared with the unit as read in the write session: only what differs is sent, and a unit that already is in the requested state is returned without writing anything. A setpoint for a unit that is stopped and stays stopped is refused (`UnitStopped`) unless `when_stopped="dialog"`; its range is the one the dialog's number input shows, after a mode change in the same call (seen on a real iTM: the range follows the new mode, and mode and setpoint both apply from one dialog), see `set_setpoint`. |
+| `set_setpoint(unit, value, *, confirm=True, when_stopped="refuse")` | Change a unit's setpoint, decimals included (`float`; see [Setpoints](#setpoints) for the two ways and their cost). A running unit whose panel shows another whole degree takes a whole value from the operation panel; any other value goes through the unit's settings dialog and is checked by exact reads. The iTM ignores the panel's setpoint while the unit is stopped, so that is refused (`UnitStopped`) by default; with `when_stopped="dialog"` it goes through the unit's settings dialog instead, which the iTM keeps while the unit is stopped and uses when it starts. The dialog's number input has its own range, which follows the unit's setpoint limit (seen: the heating limit's own range while that limit is on, 16-32 with it off), and its own step (0.1 °C as seen); a value outside the range or between two steps raises `SetpointOutOfRange` before anything is saved, never rounded. Validated on a real iTM in heating and cooling (the panel showed the new setpoint after 3-4 s, running and stopped), and a decimal written through the dialog and read back exactly. |
+| `apply(unit, *, power=None, mode=None, fan_speed=None, confirm=True, setpoint=None, when_stopped="refuse")` | Change power, mode, fan speed and/or setpoint in one write, through the settings dialog. The request is compared with the unit as read in the write session: only what differs is sent, and a unit that already is in the requested state is returned without writing anything. A setpoint for a unit that is stopped and stays stopped is refused (`UnitStopped`) unless `when_stopped="dialog"`; its range and step are the ones the dialog's number input shows, after a mode change in the same call (seen on a real iTM: the range follows the new mode, and mode and setpoint both apply from one dialog), see `set_setpoint`. The setpoint is compared with the exact one that input opens with, so asking one opens the dialog also when the unit has it already (no write then), and the write is checked by exact reads. |
 | `recent_writes(seconds=86400)` | The changes sent to each unit within the last `seconds` (at most a day), as `dict[str, int]`; what the write budgets compare with. No request. |
 | `set_power(unit, on, *, confirm=True)` | Start or stop a unit. |
 | `set_mode(unit, mode, *, confirm=True)` | Change the operation mode. |
@@ -614,7 +635,10 @@ which costs no unit write, no spacing (`min_write_interval`) and no count:
 
 - `apply` and its shortcuts, `set_setpoint` and `set_power_state` compare with
   the unit's panel in the write's login and send only what differs (nothing
-  when it all shows).
+  when it all shows). A setpoint the panel can't tell from the unit's (it shows
+  whole degrees) is compared with the exact value the settings dialog's number
+  input opens with, and the dialog is cancelled when nothing else differs (see
+  [Setpoints](#setpoints)).
 - `set_unit_settings` opens the settings dialog and changes only the settings
   it doesn't show yet; when it shows them all it cancels the dialog. A reset is
   always sent.
@@ -684,6 +708,37 @@ wait. A call cancelled during the check (with `confirm=True`) stops
 These comparisons and the check are tested against the simulated iTM only; the
 reads and writes they use are the validated ones, except a zone's unit written
 through its own panel inside the zone.
+
+### Setpoints
+
+The iTM keeps a unit's setpoint in tenths of a degree, and shows it in two
+places that differ:
+
+- The operation panel (the icon view, `fetch_unit`, `fetch_units()`) offers
+  whole degrees only (`setpoint_range`) and shows the whole degree below the
+  setpoint: 20 for a unit at 20.5 or 20.7 (seen on a real iTM).
+- The settings dialog's number input opens with the exact setpoint and takes a
+  value within its range (the unit's setpoint limit) in its steps (0.1 °C as
+  seen; the client reads the step from the input and refuses a value between
+  two steps, as the web UI does). The list view shows the exact setpoint too.
+
+Exact reads: `fetch_units(view="list")`, one request for the whole zone (it
+ends a shared session, see [Sessions](#sessions)), or
+`fetch_unit(name, exact_setpoint=True)`, which opens the unit's settings dialog,
+ticks its setpoint, opens the number input, reads it and cancels both: five
+requests more than `fetch_unit(name)`, nothing saved.
+
+`set_setpoint` takes one of two ways:
+
+| Value | Way | Checked by |
+| :---- | :-- | :--------- |
+| A whole degree the panel offers, on a running unit whose panel shows another one | The operation panel: a pick and a commit | The panel, every `confirm_interval` |
+| A decimal; a value the panel doesn't offer; the whole degree the panel shows already (20 may be 20.5); a stopped unit with `when_stopped="dialog"` | The settings dialog: open, tick the setpoint, the number input, OK and Yes. A value the input opens with already is not written (the dialog is cancelled) | Exact reads (five requests more per read), in the write's login |
+
+`apply(setpoint=...)` always takes the dialog, so asking a setpoint opens it
+also when the unit has it already. `set_zone_setpoint` goes through the zone's
+panel and the members' panels, in whole degrees: a decimal is refused, and a
+member at 21.5 counts as having 21 (use `set_setpoint` for an exact value).
 
 ### Write budget
 
@@ -994,7 +1049,7 @@ all while writes are paused: with `confirm=True` the call raises
 | `ExperimentalError` | A write not validated on a real iTM yet was asked without `allow_experimental=True`; nothing was sent. See [Experimental functions](#experimental-functions). |
 | `UnitStopped` | A setpoint for a stopped unit or zone, which the iTM would ignore (subclass of `ItmCommandError`); `.name` names it. The change was not sent. |
 | `NotOffered` | The unit or zone doesn't offer what was asked: a power state, an operation mode, fan speed control, a settings dialog option, a wall remote lock value, an airflow direction (subclass of `ItmCommandError`); `.value` is what was asked, `.options` what it offers (empty when it offers none), `.name` the unit or zone where known. Nothing was changed. |
-| `SetpointOutOfRange` | The unit does not accept the setpoint (subclass of `NotOffered`). The allowed setpoints depend on the unit and its operation mode; the ones it accepts now are in `.allowed` (and `.options`). |
+| `SetpointOutOfRange` | The unit does not accept the setpoint (subclass of `NotOffered`): outside the range, or between two steps of the settings dialog's number input. The allowed setpoints depend on the unit and its operation mode; the ones it accepts now are in `.allowed` (and `.options`): for a unit the dialog's range in its steps (`.step`, 0.1 as seen), for a zone the whole degrees its panel offers (`.step` `None`). |
 | `NotConfirmed` | A change was sent but the read-back doesn't show it (subclass of `ItmCommandError`), or a unit or zone write that found its change made already got no answer to its check: a unit or zone write after `confirm_timeout`, `set_unit_settings`, the setback, hardware and screensaver settings, and the menu writes that compare their read-back by name. `.last_seen` is the last read-back (a `Unit`, the zone's points by name, `UnitSettings` or the settings read; `None` when no read of a unit or zone write got an answer). When the last read of such a check got no answer, it is of that error's type as well (`TimeoutError`, the aiohttp error, `ProtocolError`), which is its `__cause__`, `.name` the unit, zone or setting. |
 | `WriteBudgetExceeded` | A unit had as many writes as `max_writes_per_unit_per_hour` or `max_writes_per_unit_per_day` allows (subclass of `ItmCommandError`); `.name` is the unit, `.limit` the budget and `.seconds` its window (3600 or 86400). Nothing was sent. See [Write budget](#write-budget). |
 | `WriteOutcomeUnknown` | The request that makes a change (the operation panel's commit, a settings dialog's or screen's OK or its Yes) was sent but its reply, or that of a later request of the call (its clean-up, the logout), was lost (subclass of `ItmCommandError`). The error is also of the transport error's own type (`TimeoutError`, the `aiohttp` error, `ProtocolError`), which is its `__cause__`, with its attributes (an HTTP error's `.status`), so an `except TimeoutError` still catches it. After a unit or zone write the next write to it first waits for the change to show. |
@@ -1042,8 +1097,16 @@ not after a timeout.
   with `confirm_in_session=False`.
 - **Setpoint changes are ignored while a unit is stopped** on the operation
   panel (the client refuses them); the settings dialog's setpoint is kept and
-  used when the unit starts (`when_stopped="dialog"`). Setpoints are whole
-  degrees (in every reading so far, panel and dialog), so a step of 1.
+  used when the unit starts (`when_stopped="dialog"`).
+- **Setpoints have tenths of a degree.** The operation panel offers whole
+  degrees and shows the whole degree below the setpoint (20 for 20.5 and
+  20.7); the
+  settings dialog's number input opens with the exact value and takes steps of
+  0.1 °C (its step code, `data[10]`: 2), sent as °C `[whole, thousandths]`; the
+  list view shows the exact value. A decimal written through the dialog and
+  read back was seen on a real iTM; see [Setpoints](#setpoints). The setpoint
+  limits' number inputs take steps of 0.1 °C as well; the setback screen offers
+  whole degrees only.
 - **Changes take 3-8 s to reach a unit** over the Daikin bus. Every write waits
   until a read shows the new value (up to `confirm_timeout`), so the next
   change can't overtake it; a change sent while the previous one is still
@@ -1051,9 +1114,9 @@ not after a timeout.
 - Power, mode and fan speed go through the unit's settings dialog (tick the
   item, set it, OK, confirm "Instelling uitvoeren?" with *Ja*), so they can be
   combined in one write. The setpoint uses the operation panel's spinner plus a
-  `TIMER` commit, or the settings dialog (`apply(setpoint=...)`, a stopped unit
-  with `when_stopped="dialog"`). All are verified on the real device, the
-  dialog's setpoint in heating and cooling.
+  `TIMER` commit (whole degrees), or the settings dialog (decimals,
+  `apply(setpoint=...)`, a stopped unit with `when_stopped="dialog"`). All are
+  verified on the real device, the dialog's setpoint in heating and cooling.
 - Daikin limits the control commands to one indoor unit to 7,000 a year (see
   [Write budget](#write-budget)); what the iTM forwards to a unit is not known. Don't
   automate setpoints in tight loops; the client spaces writes per unit
@@ -1128,6 +1191,7 @@ itm --zone "Building/Ventilation" points
                           # zone of analog inputs only)
 itm setpoint 1:1-09 21 --when-stopped dialog  # a stopped unit's setpoint, through its
                           # settings dialog
+itm setpoint 1:1-04 21.5  # a decimal goes through the unit's settings dialog too
 itm errors                # the error information the iTM shows, if any
 itm info                  # firmware version, region settings and clock
 itm config                # everything from the menu in one session

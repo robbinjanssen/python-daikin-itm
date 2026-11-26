@@ -40,7 +40,7 @@ async def test_stopped_unit_through_the_dialog(itm: FakeITM) -> None:
     assert unit is not None
     assert (unit.setpoint, unit.running) == (22, False)
     assert (itm.units[2].setpoint, itm.units[2].running) == (22, False)
-    answers = _sent(itm, 7, 32)
+    answers = [r for r in _sent(itm, 7, 32) if r["event"] == 1]
     assert [(r["dtype"], r["array"]) for r in answers] == [(16, [22, 0])]
     assert not _sent(itm, 4, 11)
     assert itm.dialog is None
@@ -73,7 +73,9 @@ async def test_out_of_the_dialogs_range(itm: FakeITM) -> None:
     c = FakeClient(itm)
     with pytest.raises(SetpointOutOfRange) as caught:
         await c.set_setpoint(STOPPED, 40, when_stopped="dialog")
-    assert caught.value.allowed == tuple(range(16, 33))
+    assert caught.value.allowed == tuple(round(16 + n / 10, 1) for n in range(161))
+    assert caught.value.step == 0.1
+    assert "16-32 in steps of 0.1" in str(caught.value)
     assert [r["event"] for r in _sent(itm, 7, 32)] == [2]
     assert not _sent(itm, 7, 5)
     assert itm.dialog is None
@@ -87,7 +89,8 @@ async def test_same_setpoint_writes_nothing(itm: FakeITM) -> None:
     unit = await c.set_setpoint(STOPPED, 18, when_stopped="dialog")
     assert unit is not None
     assert unit.setpoint == 18
-    assert not _sent(itm, 4, 17)
+    assert not _sent(itm, 7, 5)
+    assert not [r for r in _sent(itm, 7, 32) if r["event"] == 1]
     assert c.writes_sent == {}
 
 
@@ -122,7 +125,7 @@ async def test_apply_with_setpoint(itm: FakeITM) -> None:
     unit = await c.apply(RUNNING, mode="heat", setpoint=22)
     assert unit is not None
     assert (unit.mode, unit.setpoint) == ("heat", 22)
-    assert len(_sent(itm, 4, 17)) == 1
+    assert len(_sent(itm, 7, 5)) == 1
     assert calls == [(RUNNING, "mode heat, setpoint 22")]
     assert c.recent_writes() == {RUNNING: 1}
     assert await c.apply(RUNNING, setpoint=22) is not None

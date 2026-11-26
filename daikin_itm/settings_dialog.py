@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ._bases import SessionCore
+from ._util import cleanup as _cleanup
 from ._util import cleanup_after as _cleanup_after
 from ._util import run_to_completion as _run_to_completion
 from .exceptions import ItmCommandError, NotOffered, SetpointOutOfRange
@@ -54,13 +55,16 @@ from .models import (
     DIALOG_SETTINGS,
     DT_CLOSE,
     FAN_ICONS,
+    NUMBER_STEPS,
     P_DETAILS_BUTTON,
     P_SETTINGS_BUTTON,
+    SETPOINT_TOLERANCE,
     RemoteLock,
     analog_details_from_screen,
     capabilities_from_dialog,
     details_from_screen,
     dialog_setting_choice,
+    same_setpoint,
     settings_from_dialog,
     status_from_details,
 )
@@ -69,13 +73,60 @@ from .protocol import DataType, EventType, ScreenID
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from .exceptions import ItmError
     from .models import Capabilities, DialogSetting, UnitSettings
     from .state import UIState
 
 
 # Never skipped as already done: the dialog offers a reset only while it is due.
 _RESETS = frozenset({"reset_filter_sign", "reset_dust_alarm", "force_dust_alarm_reset"})
+
+
+def split_thousandths(value: float) -> tuple[int, int]:
+    """Split a number into [whole, thousandths] the way the browser does.
+
+    The rounding is done on the total first, so 31.9999999 becomes (32, 0), and
+    both parts carry the number's sign.
+    """
+    total = round(value * 1000)
+    sign = -1 if total < 0 else 1
+    whole, thousandths = divmod(abs(total), 1000)
+    return sign * whole, sign * thousandths
+
+
+@dataclass(frozen=True)
+class NumberInput:
+    """A NUMBER dialog as the iTM opened it: its kind, value, range and step."""
+
+    screen: int
+    dialog_id: int
+    kind: int  # how to answer it: 0 int, 1 float, 2 °C, 3 °F
+    current: float  # the value it opens with
+    low: float
+    high: float
+    step: float | None  # None: a step code this client doesn't know
+
+    def in_range(self, value: float) -> bool:
+        """Tell whether value is within the input's range."""
+        return self.low <= value <= self.high
+
+    def on_step(self, value: float) -> bool:
+        """Tell whether value is a multiple of the input's step (unknown: True)."""
+        if self.step is None:
+            return True
+        steps = value / self.step
+        return abs(steps - round(steps)) * self.step < SETPOINT_TOLERANCE
+
+    def allowed(self) -> tuple[float, ...]:
+        """Return every value the input takes: its range, in its steps."""
+        if self.step is None:
+            return (self.low, self.high)
+        first = round(self.low / self.step)
+        if first * self.step < self.low - SETPOINT_TOLERANCE:
+            first += 1
+        last = round(self.high / self.step)
+        if last * self.step > self.high + SETPOINT_TOLERANCE:
+            last -= 1
+        return tuple(round(n * self.step, 3) for n in range(first, last + 1))
 
 
 class SettingsDialogMixin(SessionCore):
@@ -166,22 +217,10 @@ class SettingsDialogMixin(SessionCore):
         msg = f"{caps.name}: could not select fan speed {fan_speed!r}"
         raise ItmCommandError(msg)
 
-    async def answer_number(  # pylint: disable=too-many-locals
-        self,
-        button: int,
-        value: float,
-        what: str,
-        screen: int = ScreenID.SETTINGS,
-        *,
-        out_of_range: Callable[[float, float], ItmError] | None = None,
-    ) -> None:
-        """Press a "change" button and enter a number in the dialog it opens.
-
-        The dialog says which kind of number it takes (type) and its range; the
-        browser sends the value as an int, or as [integer part, thousandths]. A
-        value outside the range cancels the dialog and raises out_of_range(low,
-        high), or an ItmCommandError.
-        """
+    async def _open_number(
+        self, button: int, what: str, screen: int = ScreenID.SETTINGS
+    ) -> NumberInput:
+        """Press a "change" button and read the number input it opens."""
         reply = await self.send(screen, button)
         dialogs = [
             u for u in reply.screens if u.update == "DLG_OPEN" and u.data[1] == "NUMBER"
@@ -190,63 +229,135 @@ class SettingsDialogMixin(SessionCore):
             msg = f"{what}: no number input opened: {reply.dialogs()}"
             raise ItmCommandError(msg)
         d = dialogs[0]
-        dialog_id, kind = d.data[0], d.data[2]
-        low = d.data[6] + d.data[7] / 1000
-        high = d.data[8] + d.data[9] / 1000
-        if not low <= value <= high:
-            await self.send(d.screen, dialog_id, EventType.CLICK2)
-            if out_of_range is not None:
-                raise out_of_range(low, high)
-            msg = f"{what}: {value} outside the iTM's range {low}-{high}"
-            raise ItmCommandError(msg)
-        whole = int(value)
-        thousandths = round((value - whole) * 1000)
-        if kind == 0:
+        return NumberInput(
+            screen=d.screen,
+            dialog_id=d.data[0],
+            kind=d.data[2],
+            current=round(d.data[4] + d.data[5] / 1000, 3),
+            low=d.data[6] + d.data[7] / 1000,
+            high=d.data[8] + d.data[9] / 1000,
+            step=NUMBER_STEPS.get(d.data[10]),
+        )
+
+    async def _cancel_number(self, d: NumberInput) -> None:
+        """Cancel a number input: nothing is entered."""
+        await self.send(d.screen, d.dialog_id, EventType.CLICK2)
+
+    async def _enter_number(self, d: NumberInput, value: float, what: str) -> None:
+        """Enter a number in an open number input, as its kind says.
+
+        The browser sends an int, or [integer part, thousandths]; a kind this
+        client doesn't know cancels the input and raises ItmCommandError.
+        """
+        whole, thousandths = split_thousandths(value)
+        if d.kind == 0:
             reply = await self.send(
-                d.screen, dialog_id, EventType.CLICK, DataType.INT, whole
+                d.screen, d.dialog_id, EventType.CLICK, DataType.INT, whole
             )
-        elif kind in {1, 2}:
-            data_type = DataType.FLOAT if kind == 1 else DataType.SETTEMP_C
+        elif d.kind in {1, 2}:
+            data_type = DataType.FLOAT if d.kind == 1 else DataType.SETTEMP_C
             reply = await self.send(
                 d.screen,
-                dialog_id,
+                d.dialog_id,
                 EventType.CLICK,
                 data_type,
                 2,
                 array=(whole, thousandths),
             )
-        elif kind == 3:
+        elif d.kind == 3:
             reply = await self.send(
-                d.screen, dialog_id, EventType.CLICK, DataType.SETTEMP_F, round(value)
+                d.screen, d.dialog_id, EventType.CLICK, DataType.SETTEMP_F, round(value)
             )
         else:
-            await self.send(d.screen, dialog_id, EventType.CLICK2)
-            msg = f"{what}: number input of kind {kind} is not supported"
+            await self._cancel_number(d)
+            msg = f"{what}: number input of kind {d.kind} is not supported"
             raise ItmCommandError(msg)
         await self.wait_for_progress(reply)
 
-    async def set_dialog_setpoint(self, unit: str, value: int) -> None:
+    async def answer_number(
+        self,
+        button: int,
+        value: float,
+        what: str,
+        screen: int = ScreenID.SETTINGS,
+        *,
+        step: bool = False,
+    ) -> None:
+        """Press a "change" button and enter a number in the dialog it opens.
+
+        The dialog says which kind of number it takes, its range and its step. A
+        value outside the range, or with step one that is not a multiple of the
+        step (the web UI refuses those), cancels the dialog and raises
+        ItmCommandError.
+        """
+        d = await self._open_number(button, what, screen)
+        problem = None
+        if not d.in_range(value):
+            problem = f"{value} outside the iTM's range {d.low}-{d.high}"
+        elif step and not d.on_step(value):
+            problem = f"{value} is not a multiple of the iTM's step {d.step}"
+        if problem is not None:
+            await self._cancel_number(d)
+            msg = f"{what}: {problem}"
+            raise ItmCommandError(msg)
+        await self._enter_number(d, value, what)
+
+    async def set_dialog_setpoint(self, unit: str, value: float) -> float | None:
         """Tick the setpoint in the settings dialog and enter it in its number input.
 
-        The input's range (it follows the unit's setpoint limit) counts: a value
-        outside it cancels the input and raises SetpointOutOfRange.
+        The input opens with the exact setpoint: when that is value already,
+        nothing is entered and the setpoint is unticked again. Otherwise the
+        input's range (it follows the unit's setpoint limit) and step count: a
+        value outside the range or between two steps cancels the input and
+        raises SetpointOutOfRange.
+
+        Returns
+        -------
+            The setpoint the input showed when it was value already, else None.
+
         """
-        s = ScreenID.SETTINGS
-        if not self.state.visible(s, D_SETPOINT_CHECK):
+        await self._tick_setpoint(unit, value)
+        d = await self._open_number(D_SETPOINT_BUTTON, f"{unit}: setpoint")
+        if same_setpoint(d.current, value):
+            await self._cancel_number(d)
+            await self.dialog_click(D_SETPOINT_CHECK, 0)
+            return d.current
+        if not d.in_range(value) or not d.on_step(value):
+            await self._cancel_number(d)
+            raise SetpointOutOfRange(unit, value, d.allowed(), step=d.step)
+        await self._enter_number(d, value, f"{unit}: setpoint")
+        return None
+
+    async def _tick_setpoint(self, unit: str, value: float | None = None) -> None:
+        """Tick the dialog's setpoint; refuse a dialog without one or a disabled one."""
+        if not self.state.visible(ScreenID.SETTINGS, D_SETPOINT_CHECK):
             msg = f"{unit}: the settings dialog offers no setpoint"
             raise NotOffered(msg, name=unit, value=value)
         await self.dialog_click(D_SETPOINT_CHECK, 1)
-        if self.state.get(s, D_SETPOINT_BUTTON, "ENABLED") == 0:
+        if self.state.get(ScreenID.SETTINGS, D_SETPOINT_BUTTON, "ENABLED") == 0:
             msg = f"{unit}: setpoint: the iTM keeps its control disabled"
             raise ItmCommandError(msg)
 
-        def out_of_range(low: float, high: float) -> ItmError:
-            allowed = tuple(range(math.ceil(low), math.floor(high) + 1))
-            return SetpointOutOfRange(unit, value, allowed)
+    async def read_dialog_setpoint(self, unit: str) -> float | None:
+        """Read the selected unit's exact setpoint from its settings dialog.
 
-        await self.answer_number(
-            D_SETPOINT_BUTTON, value, f"{unit}: setpoint", out_of_range=out_of_range
-        )
+        Opens the dialog, ticks the setpoint, opens its number input and reads
+        the value it opens with, then cancels the input and the dialog: five
+        requests, nothing saved.
+
+        Returns
+        -------
+            The setpoint, None when the dialog offers none.
+
+        """
+        await self.open_settings()
+        async with _cleanup(lambda: self.close_settings(ok=False)):
+            if not self.state.visible(ScreenID.SETTINGS, D_SETPOINT_CHECK):
+                return None
+            await self._tick_setpoint(unit)
+            d = await self._open_number(D_SETPOINT_BUTTON, f"{unit}: setpoint")
+            await self._cancel_number(d)
+            return d.current
 
     async def answer_text(self, screen: int, button: int, text: str, what: str) -> None:
         """Press a "change" button and enter text in the input dialog it opens.
@@ -353,9 +464,13 @@ class SettingsDialogMixin(SessionCore):
                 continue
             await self.dialog_click(combo, 0 if limit.enabled else 1)
             if limit.enabled and limit.maximum is not None:
-                await self.answer_number(max_button, limit.maximum, f"{key} max")
+                await self.answer_number(
+                    max_button, limit.maximum, f"{key} max", step=True
+                )
             if limit.enabled and limit.minimum is not None:
-                await self.answer_number(min_button, limit.minimum, f"{key} min")
+                await self.answer_number(
+                    min_button, limit.minimum, f"{key} min", step=True
+                )
         await self._change_unit_extras(changes)
         for d in DIALOG_SETTINGS:
             if d.key in picks:
@@ -471,11 +586,19 @@ class SettingsDialogMixin(SessionCore):
         power: bool | None,
         mode: str | None,
         fan_speed: str | None,
-        setpoint: int | None = None,
-    ) -> None:
+        setpoint: float | None = None,
+    ) -> float | None:
         """Change the selected unit through its settings dialog.
 
-        The dialog is cancelled when anything goes wrong.
+        A setpoint the dialog's number input shows already is left out (see
+        set_dialog_setpoint); with nothing else asked the dialog is cancelled
+        then, so nothing is written. The dialog is cancelled when anything goes
+        wrong.
+
+        Returns
+        -------
+            The setpoint the dialog showed when it was the one asked, else None.
+
         """
         await self.open_settings()
         try:
@@ -486,12 +609,15 @@ class SettingsDialogMixin(SessionCore):
                 await self.set_dialog_mode(caps, mode)
             if fan_speed is not None:
                 await self.set_dialog_fan_speed(caps, fan_speed)
+            held = None
             if setpoint is not None:
-                await self.set_dialog_setpoint(unit, setpoint)
-            await self.close_settings(ok=True)
+                held = await self.set_dialog_setpoint(unit, setpoint)
+            only_held = held is not None and (power, mode, fan_speed) == (None,) * 3
+            await self.close_settings(ok=not only_held)
         except BaseException as err:
             await self._cancel_after(err)
             raise
+        return held
 
     async def _with_details(
         self, read: Callable[[UIState], dict[str, Any]]

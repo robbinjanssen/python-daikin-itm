@@ -229,6 +229,23 @@ DT_NAME, DT_ID, DT_TYPE, DT_PORT, DT_ADDRESS = 2, 4, 6, 8, 10
 DT_INFO, DT_CHARS, DT_CLOSE = 12, 14, 15
 
 _TEMP = re.compile(r"-?\d+(?:[.,]\d+)?")
+# A number input's values come in thousandths ([whole, thousandths]).
+SETPOINT_TOLERANCE = 0.0005
+# A NUMBER dialog's step by its code (data[10]; CtNumberInput's STEP_* in the web
+# UI, whose OK refuses a value that is not a multiple of it).
+NUMBER_STEPS: dict[int, float] = {
+    0: 0.001,
+    1: 0.01,
+    2: 0.1,
+    3: 0.5,
+    4: 1,
+    5: 10,
+    6: 100,
+    7: 1000,
+    8: 10_000,
+    9: 100_000,
+    10: 1_000_000,
+}
 # A setpoint limit as the list view shows it: "18.0°C-27.0°C" (the first number may
 # be negative, the dash between the two is the separator).
 _LIMIT = re.compile(r"(-?\d+(?:[.,]\d+)?)\s*(?:°?[CF]|℃|℉)?\s*-\s*(-?\d+(?:[.,]\d+)?)")
@@ -374,6 +391,11 @@ def _temperature(text: str | None) -> float | None:
     """Read the number out of a temperature label like ``22.6°C``."""
     m = _TEMP.search(text or "")
     return float(m.group().replace(",", ".")) if m else None
+
+
+def same_setpoint(a: float | None, b: float | None) -> bool:
+    """Tell whether two setpoints are equal, to the thousandths the iTM sends."""
+    return a is not None and b is not None and abs(a - b) < SETPOINT_TOLERANCE
 
 
 def _temperature_unit(text: str | None) -> str:
@@ -843,8 +865,10 @@ class Unit:  # pylint: disable=too-many-instance-attributes
     power: str | None  # raw on/off option, e.g. "Start", "Stop", "SB Laag" (setback)
     running: bool | None  # True when "Start" (first option); setback is not running
     state_icon: int | None
-    setpoint: int | None
-    setpoint_range: tuple[int, ...]
+    # Exact from the list view and fetch_unit(exact_setpoint=True); the operation
+    # panel offers whole degrees only and shows 20 for a unit at 20.5.
+    setpoint: float | None
+    setpoint_range: tuple[int, ...]  # the panel's whole degrees
     room_temperature: float | None
     mode: str | None  # heat / cool / fan / dry / auto, None when unknown
     mode_label: str | None
@@ -991,7 +1015,7 @@ def unit_from_list_row(row: list[list[Any]]) -> Unit:
         power=None,
         running=None if power_state is None else power_state == PowerState.ON,
         state_icon=state,
-        setpoint=int(setpoint) if setpoint is not None else None,
+        setpoint=setpoint,
         setpoint_range=(),
         room_temperature=_temperature(temp_label),
         mode=normalize_mode(mode_label),

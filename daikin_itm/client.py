@@ -99,6 +99,7 @@ from .models import (
     UnitSettings,
     capabilities_from_dialog,
     point_kind,
+    same_setpoint,
     settings_from_dialog,
     unit_from_panel,
 )
@@ -581,7 +582,7 @@ def _asked(
     power: bool | None,
     mode: str | None,
     fan_speed: str | None,
-    setpoint: int | None = None,
+    setpoint: float | None = None,
 ) -> str:
     """Describe what an apply() asks, for on_write: "power on, mode heat"."""
     parts = [] if power is None else [f"power {'on' if power else 'off'}"]
@@ -590,7 +591,7 @@ def _asked(
     if fan_speed is not None:
         parts.append(f"fan speed {fan_speed}")
     if setpoint is not None:
-        parts.append(f"setpoint {setpoint}")
+        parts.append(f"setpoint {setpoint:g}")
     return ", ".join(parts)
 
 
@@ -637,15 +638,41 @@ def _matches(
     power: bool | None = None,
     mode: str | None = None,
     fan_speed: str | None = None,
-    setpoint: int | None = None,
+    setpoint: float | None = None,
 ) -> bool:
     """Tell whether a unit shows what an apply() asks."""
     return (
         (power is None or _power_is(u, on=power))
         and (mode is None or u.mode == mode)
         and (fan_speed is None or u.fan_speed == fan_speed)
-        and (setpoint is None or u.setpoint == setpoint)
+        and (setpoint is None or same_setpoint(u.setpoint, setpoint))
     )
+
+
+@dataclasses.dataclass
+class _Shows:
+    """A test that a unit shows what a unit write asked (see _matches).
+
+    exact: the setpoint went through the settings dialog, so the check reads the
+    exact setpoint (fetch_unit's exact_setpoint), not the panel's whole degrees.
+    A write sets it once it knows which way it takes.
+    """
+
+    power: bool | None = None
+    mode: str | None = None
+    fan_speed: str | None = None
+    setpoint: float | None = None
+    exact: bool = False
+
+    def __call__(self, u: Unit) -> bool:
+        """Tell whether u shows it."""
+        return _matches(
+            u,
+            power=self.power,
+            mode=self.mode,
+            fan_speed=self.fan_speed,
+            setpoint=self.setpoint,
+        )
 
 
 # set_unit_settings arguments not validated on a real iTM yet (the developing iTM's
@@ -1653,10 +1680,11 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         Args:
         ----
             view: "icons" reads each unit's operation panel (one request per unit)
-                and gives the full state. "list" reads the zone's list view instead:
-                one request for every unit, with the setpoint limits, wall remote
-                locks, error code and R32 alarm as well, but without the on/off
-                options and the setpoint range (see Unit).
+                and gives the full state, the setpoint in whole degrees (20 for
+                a unit at 20.5). "list" reads the zone's list view instead: one
+                request for every unit, with the exact setpoint, the setpoint
+                limits, wall remote locks, error code and R32 alarm as well, but
+                without the on/off options and the setpoint range (see Unit).
 
         Returns:
         -------
@@ -1819,12 +1847,19 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         )
         raise ExperimentalError(msg)
 
-    async def fetch_unit(self, name: str) -> Unit:
+    async def fetch_unit(self, name: str, *, exact_setpoint: bool = False) -> Unit:
         """Read a single unit (cheaper than fetch_units).
+
+        The operation panel shows the setpoint in whole degrees (20 for a unit at
+        20.5). With exact_setpoint it is read from the unit's settings dialog
+        instead: the dialog's setpoint ticked and its number input opened, then
+        both cancelled, so nothing is saved; five requests more.
 
         Args:
         ----
             name: The unit's name.
+            exact_setpoint: Read the exact setpoint, see above. A point whose
+                dialog offers no setpoint keeps the panel's.
 
         Returns:
         -------
@@ -1835,7 +1870,12 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             await s.open_zone(self.zone_path)
             await s.select_by_name(name)
             unit = unit_from_panel(s.state)
-            self._seen(s, [unit])
+            exact = None
+            if exact_setpoint and unit.kind is PointKind.INDOOR:
+                exact = await s.read_dialog_setpoint(name)
+            if exact is not None:
+                unit = dataclasses.replace(unit, setpoint=exact)
+            self._seen(s, [unit], exact=exact is not None)
             return unit
 
     async def fetch_points(
@@ -2780,8 +2820,10 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
     async def _confirm(
         self, unit: str, what: str, check: Callable[[Unit], bool]
     ) -> Unit:
-        """Read a unit until a change shows."""
-        checked = await self._until(functools.partial(self.fetch_unit, unit), check)
+        """Read a unit until a change shows (its exact setpoint when check says so)."""
+        checked = await self._until(
+            functools.partial(self._read_shown, unit, check), check
+        )
         u, error = checked
         if u is not None and check(u):
             return u
@@ -2794,14 +2836,17 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         msg = f"{unit}: {what} not confirmed within {self.confirm_timeout}s ({seen})"
         raise _not_confirmed(msg, unit, u, error) from error
 
-    def _seen(self, s: _Session, points: Iterable[object]) -> None:
+    def _seen(
+        self, s: _Session, points: Iterable[object], *, exact: bool = False
+    ) -> None:
         """Drop the unchecked changes a read shows made, so no write waits for them.
 
         Only a read of what the iTM sent counts: not one in a write block (a
         session that made a write), nor one while the panel or the settings
         dialog holds a pick of the client. In a kept session the read comes after
         the way back to the start, which shows each unit again until no pick is
-        left. A zone write's change is dropped per indoor unit that shows it.
+        left. A zone write's change is dropped per indoor unit that shows it, a
+        setpoint written through the settings dialog only by an exact read.
         """
         if not self._unconfirmed or s.writing:
             return
@@ -2812,10 +2857,12 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             if not isinstance(name, str):
                 continue
             later = self._unconfirmed.get(name)
-            if later is not None and self._shows(later, point):
+            if later is not None and self._shows(later, point, exact=exact):
                 del self._unconfirmed[name]
 
-    def _shows(self, later: Callable[[], Awaitable[object]], point: object) -> bool:
+    def _shows(
+        self, later: Callable[[], Awaitable[object]], point: object, *, exact: bool
+    ) -> bool:
         """Tell whether a point read shows the change the check later waits for."""
         if (
             not isinstance(later, functools.partial)
@@ -2824,7 +2871,12 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             return False
         name = getattr(later.func, "__name__", "")
         if name == "_confirm":
-            return isinstance(point, Unit) and bool(later.args[2](point))
+            check = later.args[2]
+            return (
+                isinstance(point, Unit)
+                and (exact or not getattr(check, "exact", False))
+                and bool(check(point))
+            )
         if name == "_confirm_zone":
             return (
                 isinstance(point, Unit)
@@ -3381,18 +3433,21 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
 
     @_one_login
     async def set_zone_setpoint(
-        self, zone: str, value: int, *, confirm: bool = True
+        self, zone: str, value: float, *, confirm: bool = True
     ) -> dict[str, Unit] | None:
-        """Give every running unit of a zone the same setpoint.
+        """Give every running unit of a zone the same setpoint, in whole degrees.
 
         Through the zone's panel when every indoor unit runs with another
         setpoint, otherwise through the panel of each running one that does;
         the ones that have it are left out and checked (see verify_timeout).
+        The panels offer whole degrees and show a unit's setpoint in whole
+        degrees (20 for 20.5), so a unit at 21.5 counts as having 21: use
+        set_setpoint for a decimal or an exact setpoint.
 
         Args:
         ----
             zone: The zone's name, below the client's zone path.
-            value: The setpoint, one the zone's panel offers.
+            value: The setpoint, a whole degree the zone's panel offers.
             confirm: Wait until every running indoor unit in the zone shows it.
 
         Returns:
@@ -3402,9 +3457,16 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             then, unless one moves away within verify_timeout). None when not
             confirmed or in a dry run.
 
+        Raises:
+        ------
+            NotOffered: A decimal value, before anything is sent.
+
         """
         self._writable()
-        what = f"setpoint {value}"
+        if not float(value).is_integer():
+            msg = f"{zone}: setpoint {value}: a zone's panel offers whole degrees only"
+            raise NotOffered(msg, name=zone, value=value)
+        what = f"setpoint {value:g}"
 
         def needs(u: Unit) -> dict[str, Any]:
             return {} if not u.running or u.setpoint == value else {"setpoint": value}
@@ -3419,7 +3481,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             nums = list(current.setpoint_range)
             if value not in nums:
                 raise SetpointOutOfRange(zone, value, current.setpoint_range)
-            await s.choose(P_SETPOINT, nums.index(value))
+            await s.choose(P_SETPOINT, nums.index(int(value)))
             await s.commit(self.commit_delay)
 
         return await self._zone_write(
@@ -3514,25 +3576,31 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
     async def set_setpoint(
         self,
         unit: str,
-        value: int,
+        value: float,
         *,
         confirm: bool = True,
         when_stopped: str = "refuse",
     ) -> Unit | None:
-        """Change a unit's setpoint.
+        """Change a unit's setpoint, in the settings dialog's steps (0.1 °C seen).
 
-        A running unit takes it from the operation panel. The iTM ignores the
-        panel's setpoint while the unit is stopped, so by default that is refused;
-        with when_stopped="dialog" it goes through the unit's settings dialog
-        instead, which the iTM keeps for when the unit starts (seen on a real iTM
-        in heating and cooling).
+        The operation panel offers and shows whole degrees (20 for a unit at
+        20.5). A running unit whose panel shows another whole degree takes a
+        whole value from the panel, checked by the panel: the cheap way. Any
+        other value goes through the unit's settings dialog: a decimal, a value
+        the panel doesn't offer, or the whole degree the panel shows already (20
+        may be 20.5). Its number input opens with the exact setpoint, so a value
+        the unit has is not written, and the write is checked by exact reads
+        (fetch_unit's exact_setpoint: five requests more per read). The iTM
+        ignores the panel's setpoint while the unit is stopped, so by default
+        that is refused; with when_stopped="dialog" it goes through the settings
+        dialog, which the iTM keeps for when the unit starts (seen on a real iTM
+        in heating and cooling, and a decimal written and read back).
 
         Args:
         ----
             unit: The unit's name.
-            value: The new setpoint: one of the unit's setpoint_range, or for a
-                stopped unit within the settings dialog's range (the unit's
-                setpoint limit).
+            value: The new setpoint: within the settings dialog's range (the
+                unit's setpoint limit) and a multiple of its step.
             confirm: Wait until the change shows on the unit. Without, the next
                 write to the same unit first waits until this change shows.
             when_stopped: "refuse" (UnitStopped) or "dialog", see above.
@@ -3546,36 +3614,37 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         Raises:
         ------
             ItmCommandError: The unit is stopped (UnitStopped), the value is out of
-                range (SetpointOutOfRange), or the change did not show in time.
+                range or between two steps (SetpointOutOfRange, before anything
+                is saved), or the change did not show in time.
             ValueError: An unknown when_stopped.
 
         """
         self._writable()
         _when_stopped(when_stopped)
-        what = f"setpoint {value}"
-
-        def check(u: Unit) -> bool:
-            return u.setpoint == value
+        what = f"setpoint {value:g}"
+        check = _Shows(setpoint=value)
 
         async def change(s: _Session) -> Unit | None:
             current = unit_from_panel(s.state)
-            if current.running:
-                nums = list(current.setpoint_range)
-                if value not in nums:
-                    raise SetpointOutOfRange(unit, value, current.setpoint_range)
-                if current.setpoint == value:
-                    return current
-                await s.choose(P_SETPOINT, nums.index(value))
+            nums = list(current.setpoint_range)
+            panel = bool(
+                current.running
+                and float(value).is_integer()
+                and value in nums
+                and current.setpoint is not None
+                and not same_setpoint(current.setpoint, value)
+            )
+            check.exact = not panel
+            if panel:
+                await s.choose(P_SETPOINT, nums.index(int(value)))
                 await s.commit(self.commit_delay)
-            elif when_stopped == "refuse":
+                return None
+            if not current.running and when_stopped == "refuse":
                 raise UnitStopped(unit)
-            elif current.setpoint == value:
-                return current
-            else:
-                await s.change_settings(
-                    unit, power=None, mode=None, fan_speed=None, setpoint=value
-                )
-            return None
+            held = await s.change_settings(
+                unit, power=None, mode=None, fan_speed=None, setpoint=value
+            )
+            return None if held is None else dataclasses.replace(current, setpoint=held)
 
         return await self._write_unit(
             unit, what, change, self._unit_check(unit, what, check), confirm=confirm
@@ -3616,12 +3685,16 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         mode: str | None = None,
         fan_speed: str | None = None,
         confirm: bool = True,
-        setpoint: int | None = None,
+        setpoint: float | None = None,
         when_stopped: str = "refuse",
     ) -> Unit | None:
         """Change power, mode, fan speed and/or setpoint of a unit in one go.
 
         This goes through the unit's settings dialog, one write for all of them.
+        A setpoint is compared with the exact one the dialog's number input
+        opens with (the panel shows whole degrees), and checked by reading the
+        exact setpoint (see set_setpoint): asking one opens the dialog, also
+        when the unit has it already.
 
         Args:
         ----
@@ -3634,7 +3707,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
                 write to the same unit first waits until this change shows.
             setpoint: The new setpoint, within the range of the settings
                 dialog's number input (the unit's setpoint limit), as it shows
-                after a mode change in the same call.
+                after a mode change in the same call, and a multiple of its step.
             when_stopped: For a setpoint while the unit is stopped and stays
                 stopped: "refuse" (UnitStopped) or "dialog" (write it; the iTM
                 keeps it for when the unit starts), as in set_setpoint.
@@ -3687,8 +3760,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             to_mode = None if current.mode == want.get("mode") else want.get("mode")
             fan = want.get("fan_speed")
             to_fan = None if current.fan_speed == fan else fan
-            temp = want.get("setpoint")
-            to_setpoint = None if current.setpoint == temp else temp
+            to_setpoint = want.get("setpoint")
             to = (to_power, to_mode, to_fan, to_setpoint)
             if to == (None, None, None, None):
                 return current
@@ -3698,20 +3770,25 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
                 for (k, v), sent in zip(asked.items(), to, strict=True)
                 if v is not None and sent is None
             )
-            await s.change_settings(
+            held = await s.change_settings(
                 unit,
                 power=to_power,
                 mode=to_mode,
                 fan_speed=to_fan,
                 setpoint=to_setpoint,
             )
-            return None
+            if held is None:
+                return None
+            left["setpoint"] = to_setpoint
+            if (to_power, to_mode, to_fan) != (None, None, None):
+                return None
+            return dataclasses.replace(current, setpoint=held)
 
         def kept() -> Callable[[Unit], bool] | None:
-            return functools.partial(_matches, **left) if left else None
+            return _Shows(**left, exact="setpoint" in left) if left else None
 
         what = _asked(power=power, mode=mode, fan_speed=fan_speed, setpoint=setpoint)
-        check = functools.partial(_matches, **asked)
+        check = _Shows(**asked, exact=setpoint is not None)
         return await self._write_unit(
             unit,
             what,
@@ -3727,9 +3804,15 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         """Return how to check a write to a unit's power, mode, fan or setpoint."""
         return (
             functools.partial(self._confirm, unit, what, check),
-            functools.partial(self.fetch_unit, unit),
+            functools.partial(self._read_shown, unit, check),
             check,
         )
+
+    async def _read_shown(self, unit: str, check: Callable[[Unit], bool]) -> Unit:
+        """Read a unit for a check: with the exact setpoint when it says so (_Shows)."""
+        if getattr(check, "exact", False):
+            return await self.fetch_unit(unit, exact_setpoint=True)
+        return await self.fetch_unit(unit)
 
     async def set_power(
         self,

@@ -249,9 +249,18 @@ class SetpointOutOfRange(NotOffered):
 
     The allowed setpoints depend on the unit and its operation mode, so they may have
     changed since the unit was last read. A NotOffered (options: the allowed ones).
+    A zone's operation panel offers whole degrees; a unit's settings dialog a range
+    in steps (step), and a value between two steps is refused as well.
     """
 
-    def __init__(self, unit: str, value: int, allowed: tuple[int, ...]) -> None:
+    def __init__(
+        self,
+        unit: str,
+        value: float,
+        allowed: tuple[float, ...],
+        *,
+        step: float | None = None,
+    ) -> None:
         """Initialize the error.
 
         Args:
@@ -259,12 +268,20 @@ class SetpointOutOfRange(NotOffered):
             unit: The name of the unit.
             value: The setpoint that was asked for.
             allowed: The setpoints the unit accepts now, as read while writing.
+            step: The settings dialog's step between them, None for the panel's.
 
         """
-        msg = f"{unit}: setpoint {value} outside allowed range {list(allowed)}"
+        if step is None or not allowed:
+            msg = f"{unit}: setpoint {value} outside allowed range {list(allowed)}"
+        else:
+            msg = (
+                f"{unit}: setpoint {value} not accepted: {allowed[0]:g}-"
+                f"{allowed[-1]:g} in steps of {step:g}"
+            )
         super().__init__(msg, name=unit, value=value, options=allowed)
         self.unit = unit
         self.allowed = allowed
+        self.step = step
 
 
 class WriteBudgetExceeded(ItmCommandError):  # noqa: N818 - public API name
