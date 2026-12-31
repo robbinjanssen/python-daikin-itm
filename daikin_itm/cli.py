@@ -1,4 +1,4 @@
-"""Small CLI for debugging: ``itm status``, ``itm zones``, ``itm setpoint 1:1-04 21``.
+"""Small CLI for debugging: ``itm status``, ``itm zones``, ``itm setpoint 1:1-04 21.5``.
 
 Credentials come from ITM_USERNAME / ITM_PASSWORD, or --creds pointing at the JSON
 written by ``op item get <id> --fields label=username,label=password --reveal
@@ -149,6 +149,11 @@ def _replace(path: Path, text: str) -> None:
         raise
 
 
+def _degrees(value: float | None) -> str:
+    """Show a setpoint: 21, 21.5, or - when there is none."""
+    return "-" if value is None else f"{value:g}"
+
+
 def _print_units(
     units: dict[str, Unit],
     caps: dict[str, Capabilities],
@@ -175,7 +180,8 @@ def _print_units(
         _out(
             f"{u.name:14} {desc or '-':22} {power:8} "
             f"{u.mode_label or '-':10} {u.fan_speed or '-':7} "
-            f"{u.setpoint or '-':>8} {rng:>7} {temp:>6}{thermo}  {u.error_code or ''}"
+            f"{_degrees(u.setpoint):>8} {rng:>7} {temp:>6}{thermo}  "
+            f"{u.error_code or ''}"
         )
 
 
@@ -184,7 +190,7 @@ def _print_change(unit: str, u: Unit | None) -> None:
     if u is not None:
         _out(
             f"{unit}: power={u.power} mode={u.mode_label} fan={u.fan_speed} "
-            f"setpoint={u.setpoint}"
+            f"setpoint={_degrees(u.setpoint)}"
         )
 
 
@@ -240,7 +246,8 @@ async def _points(client: ItmClient, args: argparse.Namespace) -> None:
             power = p.power or (p.power_state.value if p.power_state else "-")
             _out(
                 f"{p.name:14} {p.kind.value:12} {power:8} {p.mode_label or '-':10} "
-                f"{p.fan_speed or '-':7} {p.setpoint or '-':>8}  {p.error_code or ''}"
+                f"{p.fan_speed or '-':7} {_degrees(p.setpoint):>8}  "
+                f"{p.error_code or ''}"
             )
 
 
@@ -602,7 +609,7 @@ async def _setpoint(client: ItmClient, args: argparse.Namespace) -> None:
     """Change a unit's setpoint."""
     u = await client.set_setpoint(args.unit, args.value, when_stopped=args.when_stopped)
     if not _print_plan(client):
-        _out(f"{args.unit}: setpoint now {u.setpoint if u else None}")
+        _out(f"{args.unit}: setpoint now {_degrees(u.setpoint) if u else None}")
 
 
 async def _caps(client: ItmClient, args: argparse.Namespace) -> None:
@@ -766,7 +773,7 @@ def _parser() -> argparse.ArgumentParser:
     z.add_argument("path", nargs="?", help="e.g. 'Building'")
     s = sub.add_parser("setpoint", help="change a unit's setpoint")
     s.add_argument("unit")
-    s.add_argument("value", type=int)
+    s.add_argument("value", type=float, help="°C, e.g. 21 or 21.5")
     s.add_argument(
         "--when-stopped",
         choices=WHEN_STOPPED,
@@ -902,7 +909,7 @@ def _add_menu_commands(sub: Any) -> None:
     )
     cz.add_argument("zone_name", metavar="zone")
     cz.add_argument("--power", choices=["on", "off", "setback-low", "setback-high"])
-    cz.add_argument("--setpoint", type=int)
+    cz.add_argument("--setpoint", type=float, help="°C, whole degrees")
     cz.add_argument("--mode", choices=["heat", "cool", "fan", "dry", "auto"])
     cz.add_argument("--fan", choices=["low", "medium", "high", "auto"])
 

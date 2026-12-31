@@ -23,8 +23,9 @@ class FakeUnit:  # pylint: disable=too-many-instance-attributes
 
     name: str
     running: bool = True
-    setpoint: int = 21
+    setpoint: float = 21
     setpoint_range: tuple[int, ...] = (19, 20, 21, 22, 23, 24)
+    setpoint_step: int = 2  # the settings dialog's number input: step code, 0.1
     temp: float = 21.0
     mode: str = "Heat"
     modes: tuple[str, ...] = ("Fan", "Cool", "Heat")

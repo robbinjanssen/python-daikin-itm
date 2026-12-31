@@ -316,7 +316,7 @@ async def test_no_answer_while_checking(itm: FakeITM) -> None:
     class Unanswered(FakeClient):
         """Every read of the unit after the write's own gets no answer."""
 
-        async def fetch_unit(self, name: str) -> Unit:
+        async def fetch_unit(self, name: str, **_kwargs: Any) -> Unit:
             raise aiohttp.ClientConnectionError(name)
 
     c = Unanswered(itm, confirm_interval=0.001, verify_timeout=0.05)
@@ -846,10 +846,10 @@ async def test_check_without_answers_ends_quietly(
     class Unanswered(FakeClient):
         """The reads of the unit get no answer while failing is set."""
 
-        async def fetch_unit(self, name: str) -> Unit:
+        async def fetch_unit(self, name: str, **kwargs: Any) -> Unit:
             if failing[0]:
                 raise aiohttp.ClientConnectionError(name)
-            return await super().fetch_unit(name)
+            return await super().fetch_unit(name, **kwargs)
 
     caplog.set_level(logging.INFO, logger="daikin_itm")
     c = Unanswered(itm, confirm_interval=0.001, verify_timeout=0.05)
@@ -872,10 +872,10 @@ async def test_partial_check_error_leaves_the_sent_part(itm: FakeITM) -> None:
     class Unanswered(FakeClient):
         """The reads of the unit get no answer while failing is set."""
 
-        async def fetch_unit(self, name: str) -> Unit:
+        async def fetch_unit(self, name: str, **kwargs: Any) -> Unit:
             if failing[0]:
                 raise aiohttp.ClientConnectionError(name)
-            return await super().fetch_unit(name)
+            return await super().fetch_unit(name, **kwargs)
 
     c = Unanswered(itm, confirm_interval=0.001, verify_timeout=0.05)
     target = _partial(itm, PARTIALS["apply mode and setpoint"])
