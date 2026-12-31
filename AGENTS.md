@@ -713,4 +713,4 @@ changing it.
   to PyPI with the `PYPI_TOKEN` secret. The version in `pyproject.toml` stays
   `0.0.0`; don't bump it.
 - Renovate keeps dependencies up to date and automerges minor and patch
-  updates.
+  updates, and major updates of the development tools.
