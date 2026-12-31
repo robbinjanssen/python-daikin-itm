@@ -13,7 +13,7 @@ from daikin_itm import ItmClient, LoginRejected, MemorySessionStore, SessionInUs
 from daikin_itm.client import _USER_LOCKS, _lock_origin
 
 from .fake_itm import FakeITM
-from .test_client import FakeClient
+from .test_client import FakeClient, confirmed
 
 HOST = "itm.example"
 
@@ -97,7 +97,7 @@ async def test_waiting_for_another_client_has_a_limit(itm: FakeITM) -> None:
         sent = len(itm.requests)
         with pytest.raises(SessionInUse, match="in use by another client") as err:
             await b.fetch_units()
-        assert isinstance(err.value, LoginRejected)
+        assert not isinstance(err.value, LoginRejected)
         assert len(itm.requests) == sent
         assert not b._lock.locked()
         assert len(await a.fetch_units()) == 3
@@ -185,6 +185,21 @@ async def test_release_while_another_client_holds_the_session(itm: FakeITM) -> N
     assert itm.logins == 1
     store.token = "f" * 32
     assert await b.release_saved_session() is True
+
+
+async def test_release_while_a_write_waits_to_log_in(itm: FakeITM) -> None:
+    """A write block that hasn't logged in yet doesn't skip the session lock."""
+    store = MemorySessionStore()
+    a = FakeClient(itm, store=store, min_write_interval=0.3)
+    b = FakeClient(itm, store=store)
+    await a.set_fan_speed("1:1-04", "high")
+    write = asyncio.create_task(a.set_fan_speed("1:1-04", "low"))
+    await asyncio.sleep(0.01)
+    async with b.shared_session():
+        await b.fetch_units()
+        assert await a.release_saved_session() is False
+        assert len(await b.fetch_units()) == 3
+    assert confirmed(await write).fan_speed == "low"
 
 
 class SlowStore(MemorySessionStore):
