@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import pytest
 
-from daikin_itm import ItmCommandError
+from daikin_itm import ConversionType, ItmClient, ItmCommandError
 
 from .fake_itm import FakeITM
 from .test_client import FakeClient
@@ -33,8 +34,32 @@ OPT_INS: list[tuple[str, tuple[Any, ...], dict[str, Any], str]] = [
         "allow_service_change",
     ),
     (
+        "set_energy_room_temperature",
+        (SERVICE, "1:1-00"),
+        {"allow_service_change": True},
+        "allow_restart",
+    ),
+    (
         "set_energy_collection_start",
         (SERVICE, "April"),
+        {"allow_service_change": True},
+        "allow_restart",
+    ),
+    (
+        "set_energy_collection_start",
+        (SERVICE, "April"),
+        {"allow_restart": True},
+        "allow_service_change",
+    ),
+    (
+        "set_energy_conversion",
+        (SERVICE, ConversionType(name="Power", one="Wh")),
+        {"allow_restart": True},
+        "allow_service_change",
+    ),
+    (
+        "set_energy_conversion",
+        (SERVICE, ConversionType(name="Power", one="Wh")),
         {"allow_service_change": True},
         "allow_restart",
     ),
@@ -85,3 +110,15 @@ async def test_refused_before_anything_is_sent(
         await getattr(client, method)(*args, **kwargs)
     assert not itm.requests
     assert not client.planned
+
+
+def test_every_opt_in_is_listed() -> None:
+    """OPT_INS holds every public method's allow_* keyword, so none is missed."""
+    pairs = {
+        (name, param)
+        for name, method in inspect.getmembers(ItmClient, inspect.iscoroutinefunction)
+        if not name.startswith("_")
+        for param in inspect.signature(method).parameters
+        if param.startswith("allow_")
+    }
+    assert pairs == {(method, flag) for method, _, _, flag in OPT_INS}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -92,6 +93,61 @@ async def test_the_known_version_does_not_pause(itm: FakeITM) -> None:
     await c.set_setpoint(UNIT, 21)
     assert itm.units[1].setpoint == 21
     assert c.session_info.writes_paused is None
+
+
+async def test_the_known_version_from_the_constructor(itm: FakeITM) -> None:
+    """known_web_version is the version of the first login: no pause for it."""
+    c = FakeClient(itm, pause_writes_on_version_change=True, known_web_version=NEW)
+    assert c.web_version == NEW
+    await c.set_setpoint(UNIT, 21)
+    assert itm.units[1].setpoint == 21
+    assert c.session_info.writes_paused is None
+
+
+async def test_confirm_a_version_that_was_replaced(itm: FakeITM) -> None:
+    """Confirming the version shown before a second update keeps writes paused."""
+    c = FakeClient(itm, pause_writes_on_version_change=True)
+    await c.fetch_units()
+    itm.web_version = "Ver1.50.00"
+    await c.fetch_units()
+    with pytest.raises(ValueError, match=r"Ver1\.50\.00"):
+        c.confirm_web_version(NEW)
+    assert c.session_info.writes_paused == (WEB_VERSION, "Ver1.50.00")
+    c.confirm_web_version("Ver1.50.00")
+    assert c.session_info.writes_paused is None
+    c.confirm_web_version(NEW)
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "kwargs"),
+    [
+        ("set_setback", (), {"high_up": 2}),
+        ("set_hardware", (), {"backlight": 4}),
+        ("set_screensaver", (), {"off_on_error": True}),
+        ("set_clock", (datetime(2026, 3, 4, 5, 6, 7),), {}),  # noqa: DTZ001 - the iTM's local time
+        ("set_overtime_duration", (60,), {}),
+    ],
+)
+async def test_a_menu_write_that_finds_the_change(
+    itm: FakeITM, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> None:
+    """The first call is a write: its own login finds the change, nothing is saved.
+
+    Here the client can't know before the login, so the session's own guard
+    stops it before the OK.
+    """
+    c = FakeClient(itm, pause_writes_on_version_change=True)
+    before = await FakeClient(itm, known_web_version=NEW).fetch_config(system=True)
+    with pytest.raises(WritesPaused):
+        await getattr(c, method)(*args, **kwargs)
+    assert itm.session is None
+    after = await FakeClient(itm, known_web_version=NEW).fetch_config(system=True)
+    assert (after.setback, after.overtime_minutes, after.system) == (
+        before.setback,
+        before.overtime_minutes,
+        before.system,
+    )
+    assert after.info.clock_text == before.info.clock_text
 
 
 async def test_a_second_change_keeps_the_first_version(itm: FakeITM) -> None:

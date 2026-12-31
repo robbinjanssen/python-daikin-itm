@@ -427,7 +427,7 @@ The other constructor arguments are keyword-only:
 | `confirm_timeout` | `30.0` | Seconds to wait for a read to show a change. |
 | `confirm_interval` | `2.0` | Seconds between those reads. |
 | `timeout` | `30.0` | Timeout of each HTTP request in seconds. |
-| `read_only` | `False` | Refuse every write, export and the backup with `ReadOnlyError` before anything is sent, for exploring or monitoring an iTM without any risk of changing it. |
+| `read_only` | `False` | Refuse every write, export, the backup and the PPD calculation (`fetch_ppd`) with `ReadOnlyError` before anything is sent, for exploring or monitoring an iTM without any risk of changing it. |
 | `allow_experimental` | `False` | Allow the writes not validated on a real iTM yet, see [Experimental functions](#experimental-functions). |
 | `other_client_timeout` | `60.0` | Seconds a call waits while another client in the same process uses the session of the same iTM and user, before it raises `SessionInUse`; `None` waits without limit. Counted from when the client began to wait, so its calls queued meanwhile fail together. See [Sessions](#sessions). |
 | `confirm_in_session` | `True` | Check a write in the login that made it: the write and the reads that confirm it take one login instead of one each. `False` logs in for every one of those reads. See [Writes and logins](#writes-and-logins). |
@@ -435,6 +435,7 @@ The other constructor arguments are keyword-only:
 | `max_writes_per_unit_per_hour` | `None` | Refuse a unit or zone write to a unit that had this many writes sent by this client in the last hour (`WriteBudgetExceeded`, nothing sent); `None`: no limit. See [Write budget](#write-budget). |
 | `max_writes_per_unit_per_day` | `None` | The same for the last 24 hours. |
 | `pause_writes_on_version_change` | `False` | Refuse every write with `WritesPaused` after the iTM reported another web UI version, until `confirm_web_version()`. See [Web UI version](#web-ui-version). |
+| `known_web_version` | `None` | The web UI version the iTM reported before (stored by the caller), sent at the first login; the same version is no change for `pause_writes_on_version_change`. `None`: the version this library was built against. See [Web UI version](#web-ui-version). |
 | `verify_timeout` | `10.0` | Seconds a write that left out what the unit showed already keeps reading it (at most `confirm_timeout`): with `confirm=True` before it returns, with `confirm=False` in the background after it returned at once; a value that moves away meanwhile is written after all, once. See [Writes that change nothing](#writes-that-change-nothing). |
 
 A few settings are attributes, which may be changed on a client at any time:
@@ -942,9 +943,12 @@ change raises `WritesPaused` before its change is sent (a dry run too; the
 write whose own login found the change stops before its change), while reads
 keep working, until `client.confirm_web_version()` is called or the iTM
 reports the version known before again. To check a
-version the caller knew before (stored at setup, for example), set
-`client.web_version` to it before the first call: the same version is no
-change. `session_info.writes_paused` holds the versions (before, now) while
+version the caller knew before (stored at setup, for example), pass it as
+`ItmClient(..., known_web_version=...)`: the same version is no change. Without
+it every new client (every restart) pauses on firmware other than the one this
+library was built against. `client.confirm_web_version(version)` resumes only
+when the iTM still reports `version` (else `ValueError`), so a second update
+between a notice and its confirmation isn't approved unseen. `session_info.writes_paused` holds the versions (before, now) while
 writes are paused, for a repair notice. The check of a write that left out
 what the unit showed already (see
 [Writes that change nothing](#writes-that-change-nothing)) writes nothing after

@@ -724,6 +724,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         max_writes_per_unit_per_day: int | None = None,
         pause_writes_on_version_change: bool = False,
         verify_timeout: float = 10.0,
+        known_web_version: str | None = None,
     ) -> None:
         """Initialize the client.
 
@@ -776,7 +777,9 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
                 with confirm it raises, in the background check without
                 confirm nothing is sent and the error is noted in
                 session_info. False: the client adopts the new version and
-                goes on.
+                goes on. Pass the version seen before as known_web_version,
+                or every new client pauses on firmware other than the one
+                this library was built against.
             verify_timeout: Seconds a unit or zone write keeps reading the
                 values it left out because the unit showed them already (every
                 confirm_interval, at most confirm_timeout, at least one read):
@@ -791,6 +794,10 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
                 raised. close() cancels the task, leaving kept_session() waits
                 for it. A write that changes everything it was asked isn't
                 held up by it.
+            known_web_version: The web UI version the iTM reported before
+                (stored by the caller), sent at the first login instead of
+                the one this library was built against; the same version is no
+                change for pause_writes_on_version_change.
 
         Raises:
         ------
@@ -850,7 +857,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         # After a request got no answer only the logout is sent, bounded by this.
         self.logout_timeout = 5.0
         # Updated automatically if the iTM reports another one.
-        self.web_version = WEB_VERSION
+        self.web_version = known_web_version or WEB_VERSION
         self.pause_writes_on_version_change = pause_writes_on_version_change
         # The versions (before, now) of a change that pauses writes.
         self._version_change: tuple[str, str] | None = None
@@ -907,12 +914,35 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             writes_paused=self._version_change,
         )
 
-    def confirm_web_version(self) -> None:
+    def confirm_web_version(self, version: str | None = None) -> None:
         """Resume writes after a web UI version change paused them.
 
         Call it once the iTM's new version (WritesPaused, session_info) is known
         to work with this library. Does nothing when writes aren't paused.
+
+        Args:
+        ----
+            version: The version that was approved (session_info.writes_paused's
+                second one, as shown to the user). When given, writes resume
+                only if the iTM still reports it, so a second update between
+                the notice and the confirmation isn't approved unseen.
+
+        Raises:
+        ------
+            ValueError: version is given and the iTM now reports another one;
+                writes stay paused.
+
         """
+        if (
+            version is not None
+            and self._version_change is not None
+            and version != self._version_change[1]
+        ):
+            msg = (
+                f"the iTM now reports web UI version {self._version_change[1]!r}, "
+                f"not {version!r}; writes stay paused"
+            )
+            raise ValueError(msg)
         if self._version_change is not None:
             _LOGGER.info(
                 "writes resume with iTM web UI version %r", self._version_change[1]
