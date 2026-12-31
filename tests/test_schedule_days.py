@@ -360,6 +360,37 @@ def test_events_between_in_the_dst_overlap() -> None:
     assert not utc
 
 
+def test_next_event_across_the_dst_gap() -> None:
+    """After 03:20 on the day the clock skips 02:00-03:00, 02:30 is still to come.
+
+    It runs at 03:30 (fold 0's moment), after 03:15, as events_between gives it.
+    """
+    after = datetime(2025, 3, 30, 3, 10, tzinfo=AMSTERDAM)
+    found = next_event(DST_PROGRAM, after)
+    assert found is not None
+    assert found[1].target == "Zone B"
+    after = datetime(2025, 3, 30, 3, 20, tzinfo=AMSTERDAM)
+    found = next_event(DST_PROGRAM, after)
+    assert found is not None
+    at, event = found
+    assert event.target == "Zone A"
+    assert at.date() == date(2025, 3, 30)
+    assert at.astimezone(UTC) == datetime(2025, 3, 30, 1, 30, tzinfo=UTC)
+    between = events_between(DST_PROGRAM, after, after + timedelta(days=2))
+    assert between[0] == found
+
+
+def test_next_event_in_the_dst_overlap() -> None:
+    """In the hour that runs twice, the next event is never in the past."""
+    after = datetime(2025, 10, 26, 2, 20, fold=1, tzinfo=AMSTERDAM)
+    found = next_event(DST_PROGRAM, after)
+    assert found is not None
+    at, event = found
+    assert at.astimezone(UTC) > after.astimezone(UTC)
+    assert event.target == "Zone B"
+    assert (at.hour, at.minute) == (3, 15)
+
+
 async def test_simulated_program() -> None:
     """A program read from the simulated iTM: its calendar rule and weekdays."""
     itm = FakeITM()

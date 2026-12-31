@@ -279,6 +279,23 @@ async def test_exit_logs_out_and_stops_the_keep_alive(itm: FakeITM) -> None:
     assert len(itm.requests) == sent
 
 
+async def test_close_inside_the_block_logs_out(
+    itm: FakeITM, caplog: pytest.LogCaptureFixture
+) -> None:
+    """close() in an open block stops the keep-alive and logs out, with a warning."""
+    c = FakeClient(itm)
+    async with c.kept_session(keep_alive=0.01):
+        await c.fetch_units()
+        await c.close()
+        assert itm.session is None
+        sent = len(itm.requests)
+        await asyncio.sleep(0.05)
+        assert len(itm.requests) == sent
+    assert any("closed inside a kept_session" in r.getMessage() for r in caplog.records)
+    assert itm.session is None
+    assert not c._lock.locked()
+
+
 async def test_cancelled_block_logs_out(itm: FakeITM) -> None:
     """A cancelled holder logs out, also while a keep-alive POLLING is under way."""
     c = FakeClient(itm)

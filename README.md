@@ -39,21 +39,6 @@ Ver1.32.00; other firmware versions and iTM models may differ in details (see
 pip install python-daikin-itm
 ```
 
-## Changes
-
-Changes in behaviour since the previous release:
-
-- **A write never sends a value the unit shows already, and never loses
-  one.** It leaves out what the unit shows (a zone write: the units that show
-  it; a zone whose units lack different things is now written unit by unit),
-  then reads what it left out in its login for `verify_timeout` (10 s), and
-  writes it after all, once, when another change on its way moves it
-  meanwhile. With `confirm=True` the call does that before it returns (up to
-  10 s more); with `confirm=False` it returns at once and a background task of
-  the client does it (`close()` cancels it, leaving `kept_session()` waits for
-  it). See
-  [Writes that change nothing](#writes-that-change-nothing).
-
 ## Datasets
 
 ### Unit
@@ -604,7 +589,8 @@ which costs no unit write, no spacing (`min_write_interval`) and no count:
   zone's panel with everything asked, as before, whenever an indoor unit lacks
   something: those points aren't compared.
 
-A value left out is never lost either. The iTM shows a change only once it
+A value left out is written after all when another change on its way moves
+it. The iTM shows a change only once it
 reached the unit, 3-8 s after it was sent, so another client's change sent
 just before may not show yet (seen on a real iTM: a remote lock changed by one
 account and asked back to its old value by another account a moment later was
@@ -617,23 +603,33 @@ once (only what it left out and what differs then; counted, spaced and
 refused by a spent budget like any write). It never writes a third time, so
 two clients that keep asking for different values can't loop.
 
+The check can't tell a change that was already on its way from one made after
+the write: a value set at the wall remote within `verify_timeout` after a write
+that left it out is written back once. A shorter `verify_timeout` narrows that
+window, but misses a change that takes longer to arrive.
+
 With `confirm=True` the call checks before it returns, and confirms a write
 after all: `NotConfirmed`, with the last read in `last_seen`, when it still
 doesn't hold; `NotConfirmed` with `last_seen` `None` when no read of the check
-gets an answer. Such a call takes `verify_timeout` longer (about five reads
+gets an answer after a part was sent. When nothing was sent and no read gets an
+answer, the call returns what the write read (it is logged). Such a call takes `verify_timeout` longer (about five reads
 with the defaults, each a POLLING and the panel or the dialog).
 
 With `confirm=False` the call returns at once (the part that differs sent, as
 before) and a background task of the client checks what it left out, the same
 way: it reads for no longer than `verify_timeout`, writes a value that moved
-after all, once, and ends. Meanwhile it holds the unit's lock (the next write
-to that unit waits for it) and the write's login (the client's other calls use
+after all, once, and ends. Meanwhile it holds the unit's lock and the write's
+login. A newer write to the unit (or to a zone it is in) takes over: the check
+stops at its next read and writes nothing after all, as the newer write is what
+is asked now, and the newer write doesn't wait out `verify_timeout`. A write
+after all already on its way is finished first. The task holds the write's
+login (the client's other calls use
 that login meanwhile, and the login ends once the task is done; a
 `shared_session()` or `kept_session()` opened meanwhile waits for it; inside
 `kept_session()` it uses the kept login). A write after all is not confirmed in
 the background: the next write to the unit checks it first, as after any
-`confirm=False` write. An error in the task (no read gets an answer, a spent
-budget, a lost reply) is logged and noted in `session_info.last_error`, never
+`confirm=False` write. An error in the task (no read gets an answer after a part
+was sent, a spent budget, a lost reply) is logged and noted in `session_info.last_error`, never
 raised into another call; a part sent stays for the next write to check.
 `close()` (and leaving `async with ItmClient`) cancels a task still running and
 logs its login out before it returns; leaving `kept_session()` waits for it
@@ -674,9 +670,9 @@ once for each unit written, a change whose reply was lost
 (`WriteOutcomeUnknown`) counts, a write that changed nothing and a dry run
 don't. `on_write(unit, what)` is called for each. With
 `max_writes_per_unit_per_hour` or `max_writes_per_unit_per_day` a write to a unit
-that already had that many raises `WriteBudgetExceeded` before it logs in (a
-zone write: after reading its points, before its change, for the units it
-writes), also when it would have changed nothing; a warning is logged when a
+that already had that many raises `WriteBudgetExceeded` just before its change
+is sent (a zone write: for the units it writes); a write that would change
+nothing is not refused, as it sends nothing; a warning is logged when a
 unit reaches 80% of a budget. The counts are kept in memory, per client: other
 clients and other accounts writing to the same units are not counted. Both
 budgets are off by default. Tested against the simulated iTM only.
@@ -713,7 +709,7 @@ are the same iTM). Clients of other users or other iTMs don't wait for each
 other.
 
 - The calls of one client wait for each other without limit, as before. A call
-  that waits for another client raises `SessionInUse` (a `LoginRejected`)
+  that waits for another client raises `SessionInUse`
   once the client has waited `other_client_timeout` seconds (60 by default)
   for the other client, before anything is sent, instead of waiting for ever:
   for example when a task inside one client's block waits for a call of
@@ -871,7 +867,10 @@ tested against the simulated iTM only.
   a coordinator's polls and a service call's write share the one login. A
   `shared_session()` or `kept_session()` opened meanwhile joins it, with its
   rules. Leaving the block, also on an error or a cancellation, stops the
-  keep-alive and logs out.
+  keep-alive and logs out. So does `close()` while the block is still open
+  (with a warning); a call made in the block after that logs in again, without
+  a keep-alive. Close the client when you're done with it (Home Assistant:
+  when the config entry unloads), so its background checks end too.
 
 ### Administrator or normal web user
 
@@ -933,8 +932,8 @@ well. Reads are never guarded.
 | :-------- | :---------- |
 | `ItmError` | Base class for everything this library raises. |
 | `ProtocolError` | A reply could not be decoded (not an iTM reply, or an unknown layout). |
-| `LoginRejected` | The iTM refused the login: wrong credentials, or this user is logged in elsewhere (the iTM allows one session per user). The iTM gives both the same reply ("Cannot log in", same timing; seen on a real iTM), so the two can't be told apart; neither locked the account, and the session already logged in survived. Catch `SessionInUse` before it, as it is a subclass. |
-| `SessionInUse` | Another client in this process kept the same iTM user's session longer than `other_client_timeout` (subclass of `LoginRejected`); nothing was sent. |
+| `LoginRejected` | The iTM refused the login: wrong credentials, or this user is logged in elsewhere (the iTM allows one session per user). The iTM gives both the same reply ("Cannot log in", same timing; seen on a real iTM), so the two can't be told apart; neither locked the account, and the session already logged in survived. |
+| `SessionInUse` | Another client in this process kept the same iTM user's session longer than `other_client_timeout`; nothing was sent, and the iTM was not asked. |
 | `SessionEnded` | The iTM ended the session (it answered with a LOGOUT update), e.g. because the token was stale. |
 | `VersionMismatch` | The iTM expects another web UI version string (subclass of `SessionEnded`); carries it in `.version`. |
 | `ItmCommandError` | The iTM answered a command with a dialog, the UI was not as expected, or a change was not confirmed in time. |

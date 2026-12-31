@@ -302,10 +302,19 @@ def next_event(
     calendar = _calendar(program)
     for offset in range(days + 1):
         day = after.date() + timedelta(days=offset)
-        for event in _events(program, _day_pattern(calendar, day)):
-            at = datetime.combine(day, _time(event.time), tzinfo=after.tzinfo)
-            if at > after:
-                return at, event
+        # Compared as moments, as in events_between: across a DST change the
+        # wall-clock order of one tzinfo isn't the order in time (02:30 in the
+        # skipped hour runs after 03:15).
+        later = [
+            (at, event)
+            for event in _events(program, _day_pattern(calendar, day))
+            if _moment(
+                at := datetime.combine(day, _time(event.time), tzinfo=after.tzinfo)
+            )
+            > _moment(after)
+        ]
+        if later:
+            return min(later, key=lambda found: _moment(found[0]))
     return None
 
 

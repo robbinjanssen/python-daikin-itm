@@ -166,6 +166,10 @@ def _itm_today(info: ItmInfo) -> date:
     return info.clock.date()
 
 
+# How many days ahead the day overview goes: 7 was seen on a real iTM, 14 not.
+DAY_OVERVIEW_REACH = 7
+
+
 async def _schedule_compare(
     client: ItmClient, args: argparse.Namespace, on: date
 ) -> None:
@@ -180,6 +184,12 @@ async def _schedule_compare(
             sys.exit(
                 f"error: {on.isoformat()} is in the past: the iTM's date is "
                 f"{today.isoformat()}, and its day overview only goes forward"
+            )
+        if days_ahead > DAY_OVERVIEW_REACH:
+            sys.exit(
+                f"error: {on.isoformat()} is {days_ahead} days after the iTM's date "
+                f"{today.isoformat()}; its day overview reaches "
+                f"{DAY_OVERVIEW_REACH} days ahead"
             )
         p = await client.fetch_schedule(args.name, events=True, details=args.details)
         overview = await client.fetch_schedule_day(args.name, days_ahead=days_ahead)

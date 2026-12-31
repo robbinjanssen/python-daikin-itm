@@ -270,6 +270,9 @@ class _Session(
         # The request that makes the current call's change was sent (or was about
         # to be): a lost reply after it leaves the outcome unknown.
         self.change_sent = False
+        # Called before a request that changes something, by require_writable:
+        # a unit write's budget check (ItmClient._check_budget).
+        self.before_change: Callable[[], None] | None = None
 
     @property
     def menu_available(self) -> bool:
@@ -761,6 +764,8 @@ class _Session(
         if self.shared and not (self.kept or self.writing):
             msg = "a shared session only reads; write outside the block"
             raise SharedSessionError(msg)
+        if self.before_change is not None:
+            self.before_change()
 
     async def choose(self, part: int, index: int, *, confirm: bool = False) -> None:
         """Pick an option of an operation panel control.
