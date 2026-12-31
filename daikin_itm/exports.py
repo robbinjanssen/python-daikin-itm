@@ -477,7 +477,13 @@ class ExportsMixin(ClientCore):
         -------
             The PPD settings with the use per unit.
 
+        Raises:
+        ------
+            ReadOnlyError: The client is read-only: the calculation is a job the
+                iTM runs (its Execute button, then a progress dialog).
+
         """
+        self._job("calculate PPD")
         return await self._in_session(
             lambda s: read_ppd(s, start=start, end=end, calculation_day=calculation_day)
         )

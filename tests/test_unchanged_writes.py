@@ -308,7 +308,10 @@ async def test_dry_run_reads_nothing_more(itm: FakeITM) -> None:
 
 
 async def test_no_answer_while_checking(itm: FakeITM) -> None:
-    """No read of the check gets an answer: NotConfirmed, nothing written."""
+    """No read of the check gets an answer: what the write read, nothing written.
+
+    Nothing was sent, so there is nothing to confirm: no NotConfirmed.
+    """
 
     class Unanswered(FakeClient):
         """Every read of the unit after the write's own gets no answer."""
@@ -317,10 +320,9 @@ async def test_no_answer_while_checking(itm: FakeITM) -> None:
             raise aiohttp.ClientConnectionError(name)
 
     c = Unanswered(itm, confirm_interval=0.001, verify_timeout=0.05)
-    with pytest.raises(NotConfirmed) as err:
-        await c.set_mode(UNIT, "heat")
-    assert err.value.last_seen is None
-    assert isinstance(err.value.__cause__, aiohttp.ClientConnectionError)
+    shown = await c.set_mode(UNIT, "heat")
+    assert shown is not None
+    assert shown.mode == "heat"
     assert _writes(itm) == 0
 
 
@@ -796,33 +798,49 @@ async def test_without_confirm_still_overruled(
     assert any(r.levelno == logging.WARNING for r in caplog.records)
 
 
-async def test_next_write_waits_for_the_check(itm: FakeITM) -> None:
-    """A write to the unit during the check waits for it, then for its write after all.
+async def test_next_write_takes_over_the_check(itm: FakeITM) -> None:
+    """A write to the unit during the check doesn't wait for it: it takes over.
 
-    It joins the write's login meanwhile.
+    The check stops at its next read and sends nothing after all; the newer
+    write is what the caller asks now. It joins the write's login meanwhile.
     """
     c = _client(itm, CASES["set_mode"], verify_timeout=30, confirm_timeout=30)
-    itm.change_elsewhere(itm.units[0], 6, mode="Cool")
     assert await c.set_mode(UNIT, "heat", confirm=False) is not None
+    assert c._watches
+    start = time.monotonic()
     result = await c.apply(UNIT, fan_speed="high")
+    assert time.monotonic() - start < 10
     assert result is not None
-    assert (result.mode, result.fan_speed) == ("heat", "high")
-    assert not c._watches
+    assert result.fan_speed == "high"
+    await c._end_watches(cancel=False)
     writes = _write_indexes(itm)
-    assert len(writes) == 2
-    assert writes[0] > itm.changed_elsewhere[0]
-    assert _ticks(itm, 0, writes[0]) == {D_MODE_CHECK}
-    assert _ticks(itm, writes[0], writes[1]) == {D_FAN_CHECK}
-    assert dict(c.writes_sent) == {UNIT: 2}
+    assert len(writes) == 1
+    assert _ticks(itm, 0, writes[0]) == {D_FAN_CHECK}
+    assert dict(c.writes_sent) == {UNIT: 1}
     assert not c._unconfirmed
+    assert not c._watch_stops
     assert itm.logins == 1
     assert itm.session is None
 
 
-async def test_check_error_is_recorded_not_raised(
+async def test_a_write_to_another_unit_leaves_the_check(itm: FakeITM) -> None:
+    """A write to another unit leaves the check alone."""
+    c = _client(itm, CASES["set_mode"], verify_timeout=0.3, confirm_timeout=30)
+    assert await c.set_mode(UNIT, "heat", confirm=False) is not None
+    stop = c._watch_stops[UNIT]
+    other = next(u.name for u in itm.units if u.name != UNIT)
+    await c.set_fan_speed(other, "high")
+    assert not stop.is_set()
+    await _checked(c)
+
+
+async def test_check_without_answers_ends_quietly(
     itm: FakeITM, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """No read of the background check gets an answer: logged and noted, not raised."""
+    """No read of the background check gets an answer: logged, nothing sent.
+
+    Nothing was sent, so nothing is left to confirm.
+    """
     failing = [True]
 
     class Unanswered(FakeClient):
@@ -833,13 +851,12 @@ async def test_check_error_is_recorded_not_raised(
                 raise aiohttp.ClientConnectionError(name)
             return await super().fetch_unit(name, **kwargs)
 
+    caplog.set_level(logging.INFO, logger="daikin_itm")
     c = Unanswered(itm, confirm_interval=0.001, verify_timeout=0.05)
     assert await c.set_mode(UNIT, "heat", confirm=False) is not None
     await _checked(c)
-    error = c.session_info.last_error
-    assert error is not None
-    assert error.startswith("NotConfirmed")
-    assert any("left out failed" in r.getMessage() for r in caplog.records)
+    assert any("could not check" in r.getMessage() for r in caplog.records)
+    assert not any("left out failed" in r.getMessage() for r in caplog.records)
     assert itm.session is None
     assert not c._unit_lock(UNIT).locked()
     assert not c._unconfirmed
@@ -1033,3 +1050,28 @@ async def test_without_a_write_block(itm: FakeITM) -> None:
     assert itm.logins > 1
     assert itm.session is None
     assert _writes(itm) == 0
+
+
+async def test_check_cancelled_before_it_starts_releases(itm: FakeITM) -> None:
+    """A background check cancelled before its first step still lets go."""
+    c = _client(itm, CASES["set_mode"], verify_timeout=30, confirm_timeout=30)
+    real = asyncio.create_task
+    created: list[asyncio.Task[Any]] = []
+
+    def create_cancelled(coro: Any, **kw: Any) -> asyncio.Task[Any]:
+        task = real(coro, **kw)
+        task.cancel()
+        created.append(task)
+        return task
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(asyncio, "create_task", create_cancelled)
+        assert await c.set_mode(UNIT, "heat", confirm=False) is not None
+    assert created
+    await c._end_watches(cancel=False)
+    assert not c._watches
+    assert not c._releases
+    assert not c._unit_lock(UNIT).locked()
+    assert c._writing is None
+    assert itm.session is None
+    assert not c._lock.locked()

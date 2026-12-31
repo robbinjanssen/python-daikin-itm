@@ -439,6 +439,8 @@ class _SharedBlock:  # pylint: disable=too-few-public-methods,too-many-instance-
         self.writing = False
         self.writers = 0
         self.held: contextlib.AsyncExitStack | None = None
+        # A kept block's keep-alive task.
+        self.keeper: asyncio.Task[None] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -717,6 +719,13 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
 ):
     """Client for the web interface of a Daikin intelligent Touch Manager."""
 
+    _watches: set[asyncio.Task[None]]
+    # The background checks by unit watched: set to make one stop reading,
+    # because a newer write to the unit takes over.
+    _watch_stops: dict[str, asyncio.Event]
+    # Releases of the locks of background checks cancelled before they ran.
+    _releases: set[asyncio.Future[None]]
+
     def __init__(  # noqa: PLR0913, PLR0915  # pylint: disable=too-many-arguments,too-many-locals,too-many-statements
         # Keyword-only tuning arguments, part of the public API.
         self,
@@ -742,6 +751,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         max_writes_per_unit_per_day: int | None = None,
         pause_writes_on_version_change: bool = False,
         verify_timeout: float = 10.0,
+        known_web_version: str | None = None,
     ) -> None:
         """Initialize the client.
 
@@ -794,7 +804,9 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
                 with confirm it raises, in the background check without
                 confirm nothing is sent and the error is noted in
                 session_info. False: the client adopts the new version and
-                goes on.
+                goes on. Pass the version seen before as known_web_version,
+                or every new client pauses on firmware other than the one
+                this library was built against.
             verify_timeout: Seconds a unit or zone write keeps reading the
                 values it left out because the unit showed them already (every
                 confirm_interval, at most confirm_timeout, at least one read):
@@ -809,6 +821,10 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
                 raised. close() cancels the task, leaving kept_session() waits
                 for it. A write that changes everything it was asked isn't
                 held up by it.
+            known_web_version: The web UI version the iTM reported before
+                (stored by the caller), sent at the first login instead of
+                the one this library was built against; the same version is no
+                change for pause_writes_on_version_change.
 
         Raises:
         ------
@@ -868,7 +884,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         # After a request got no answer only the logout is sent, bounded by this.
         self.logout_timeout = 5.0
         # Updated automatically if the iTM reports another one.
-        self.web_version = WEB_VERSION
+        self.web_version = known_web_version or WEB_VERSION
         self.pause_writes_on_version_change = pause_writes_on_version_change
         # The versions (before, now) of a change that pauses writes.
         self._version_change: tuple[str, str] | None = None
@@ -896,7 +912,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         self._last_poll: datetime | None = None
         self._last_error: tuple[str, datetime] | None = None
         # The background checks of what a write without confirm left out.
-        self._watches: set[asyncio.Task[None]] = set()
+        self._watches, self._watch_stops, self._releases = set(), {}, set()
 
     @property
     def session_info(self) -> SessionInfo:
@@ -925,12 +941,35 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             writes_paused=self._version_change,
         )
 
-    def confirm_web_version(self) -> None:
+    def confirm_web_version(self, version: str | None = None) -> None:
         """Resume writes after a web UI version change paused them.
 
         Call it once the iTM's new version (WritesPaused, session_info) is known
         to work with this library. Does nothing when writes aren't paused.
+
+        Args:
+        ----
+            version: The version that was approved (session_info.writes_paused's
+                second one, as shown to the user). When given, writes resume
+                only if the iTM still reports it, so a second update between
+                the notice and the confirmation isn't approved unseen.
+
+        Raises:
+        ------
+            ValueError: version is given and the iTM now reports another one;
+                writes stay paused.
+
         """
+        if (
+            version is not None
+            and self._version_change is not None
+            and version != self._version_change[1]
+        ):
+            msg = (
+                f"the iTM now reports web UI version {self._version_change[1]!r}, "
+                f"not {version!r}; writes stay paused"
+            )
+            raise ValueError(msg)
         if self._version_change is not None:
             _LOGGER.info(
                 "writes resume with iTM web UI version %r", self._version_change[1]
@@ -1079,10 +1118,17 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         """Close the client: stop its background checks, close its aiohttp session.
 
         A check of what a write without confirm left out that still runs is
-        cancelled; its login is logged out before this returns. The aiohttp
+        cancelled; its login is logged out before this returns. So is the login
+        of a kept_session() still open (with a warning), and its keep-alive
+        stops; a call made in the block afterwards logs in again. The aiohttp
         session is closed only if the client created it.
         """
         await self._end_watches(cancel=True)
+        kept = self._kept
+        if kept is not None and not kept.closed:
+            _LOGGER.warning("client closed inside a kept_session(); logging it out")
+            keeper, kept.keeper = kept.keeper, None
+            await _run_to_completion(self._end_kept(kept, keeper))
         if self._owns_http and self._http is not None:
             await self._http.close()
             self._http = None
@@ -1164,7 +1210,9 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
 
         """
         block = self._shared()
-        if block is not None:
+        # A write block takes the session lock with its first login only: until
+        # then the lock below decides.
+        if block is not None and not (block.writing and block.held is None):
             async with block.lock:
                 if block.session is not None:
                     return False
@@ -1396,14 +1444,14 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         async with self._session_lock():
             block = self._kept = _SharedBlock(self, max_age)
             block.kept = True
-            keeper = None
             if keep_alive is not None:
-                keeper = asyncio.create_task(self._keep_alive(block, keep_alive))
+                block.keeper = asyncio.create_task(self._keep_alive(block, keep_alive))
             failed = True
 
             async def close() -> None:
                 block.closed = True
                 self._kept = None
+                keeper, block.keeper = block.keeper, None
                 await _run_to_completion(self._end_kept(block, keeper))
 
             async def end() -> None:
@@ -2778,10 +2826,11 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         read: Callable[[], Awaitable[_T]],
         done: Callable[[_T], bool],
         seconds: float | None = None,
+        stop: asyncio.Event | None = None,
     ) -> tuple[_T | None, Exception | None]:
-        """Read every confirm_interval until done, for up to seconds.
+        """Read every confirm_interval until done, for up to seconds, or until stop.
 
-        That is confirm_timeout unless given.
+        That is confirm_timeout unless given. Once stop is set no read is made.
 
         A read that fails on its way (a transport error, a reply that can't be
         read) hasn't seen the change yet: the next one tries again, also in a
@@ -2803,7 +2852,13 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         error: Exception | None = None
         first = True
         while True:
-            await asyncio.sleep(self.confirm_interval)
+            if stop is None:
+                await asyncio.sleep(self.confirm_interval)
+            else:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), self.confirm_interval)
+                if stop.is_set():
+                    return seen, error
             if not first and time.monotonic() >= deadline:
                 return seen, error
             first = False
@@ -2869,21 +2924,21 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             or getattr(later.func, "__self__", None) is not self
         ):
             return False
-        name = getattr(later.func, "__name__", "")
-        if name == "_confirm":
+        func = getattr(later.func, "__func__", None)
+        if func is ItmClient._confirm:
             check = later.args[2]
             return (
                 isinstance(point, Unit)
                 and (exact or not getattr(check, "exact", False))
                 and bool(check(point))
             )
-        if name == "_confirm_zone":
+        if func is ItmClient._confirm_zone:
             return (
                 isinstance(point, Unit)
                 and point.kind is PointKind.INDOOR
                 and bool(later.args[2](point))
             )
-        if name == "_confirm_settings":
+        if func is ItmClient._confirm_settings:
             return isinstance(point, UnitSettings) and not _settings_mismatch(
                 point, later.args[1]
             )
@@ -2904,6 +2959,18 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             await confirm()
         except ItmCommandError as err:
             _LOGGER.warning("%s", err)
+
+    def _take_over(self, units: Iterable[str]) -> None:
+        """Stop the background checks of units: a newer write to them takes over.
+
+        A check reading what an earlier write left out holds the unit lock; it
+        stops at its next read instead of making the newer write wait out
+        verify_timeout. A write after all it is sending is finished first.
+        """
+        for unit in units:
+            stop = self._watch_stops.get(unit)
+            if stop is not None:
+                stop.set()
 
     def _forget(self, later: Callable[[], Awaitable[object]]) -> None:
         """Drop a check from _unconfirmed, for every unit it was left for."""
@@ -2930,14 +2997,18 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         again for a write after all and then sends only what it left out.
         """
         later, _, holds = check
-        self._check_budget([unit])
+        self._take_over([unit])
         async with contextlib.AsyncExitStack() as locks:
             await locks.enter_async_context(self._unit_lock(unit))
-            self._check_budget([unit])
             await self._settle(unit)
-            self._check_budget([unit])
             async with self._write(unit, later, what) as s:
-                shown = await change(s)
+                # The budget counts what is sent: a write the unit shows already
+                # sends nothing and is never refused.
+                s.before_change = functools.partial(self._check_budget, [unit])
+                try:
+                    shown = await change(s)
+                finally:
+                    s.before_change = None
             if shown is not None:
                 kept: Callable[[_T], bool] | None = holds
             else:
@@ -2995,12 +3066,20 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         later = check[0]
         if shown is None and not confirm:
             self._unconfirmed.update(dict.fromkeys(left.sent, later))
+        stop = None if confirm else asyncio.Event()
         verify = functools.partial(
-            self._verify, left, check, kept, again, shown=shown, confirm=confirm
+            self._verify,
+            left,
+            check,
+            kept,
+            again,
+            shown=shown,
+            confirm=confirm,
+            stop=stop,
         )
-        if confirm:
+        if stop is None:
             return await verify()
-        self._watch(left.name, verify, left.locks.pop_all())
+        self._watch(left, verify, stop)
         return shown
 
     async def _verify(  # noqa: PLR0913  # pylint: disable=too-many-arguments
@@ -3012,6 +3091,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         *,
         shown: _T | None,
         confirm: bool,
+        stop: asyncio.Event | None = None,
     ) -> _T | None:
         """Read what a write left out for verify_timeout; send it after all if it moves.
 
@@ -3021,7 +3101,8 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         write's login and unit locks. When it moves away (kept fails), again
         sends it after all, once (counted and budgeted as any write); with
         confirm, later then confirms the whole write; without, that check is
-        left to the next write to left.watched.
+        left to the next write to left.watched. A newer write to one of them
+        (stop) ends the reading: what it asks replaces what was left out.
 
         Returns
         -------
@@ -3043,10 +3124,19 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             return not kept(value)
 
         checked: tuple[_T | None, Exception | None] = await self._until(
-            check[1], moved, min(self.verify_timeout, self.confirm_timeout)
+            check[1], moved, min(self.verify_timeout, self.confirm_timeout), stop
         )
         last, error = checked
+        if stop is not None and stop.is_set():
+            _LOGGER.debug("%s: a newer write takes over the check", left.name)
+            return shown
         if last is None:
+            if shown is not None:
+                # Nothing was sent: the unit showed the value, no read since did.
+                _LOGGER.info(
+                    "%s: could not check what it showed already: %r", left.name, error
+                )
+                return shown
             msg = f"{left.name}: could not check what it showed already: {error!r}"
             raise _not_confirmed(msg, left.name, None, error) from error
         if kept(last):
@@ -3071,24 +3161,52 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
 
     def _watch(
         self,
-        name: str,
+        left: _Left,
         run: Callable[[], Awaitable[object]],
-        held: contextlib.AsyncExitStack,
+        stop: asyncio.Event,
     ) -> None:
         """Run a check in the background, holding the unit locks and the write block.
 
         A write block the call runs in stays open (as one more writer) until
         the check is done, so the check reads in its login and the block logs
-        out only then.
+        out only then. A newer write to a watched unit sets stop. A task
+        cancelled before it started releases what it holds from its callback.
         """
+        held = left.locks.pop_all()
         block = self._shared()
         if block is not None and block.writing:
             block.writers += 1
         else:
             block = None
-        task = asyncio.create_task(self._watching(name, run, held, block))
+        for unit in left.watched:
+            self._watch_stops[unit] = stop
+        started = asyncio.Event()
+
+        async def watching() -> None:
+            started.set()
+            await self._watching(left.name, run, held, block)
+
+        def done(task: asyncio.Task[None]) -> None:
+            self._watches.discard(task)
+            for unit in left.watched:
+                if self._watch_stops.get(unit) is stop:
+                    del self._watch_stops[unit]
+            if not started.is_set():
+                release = asyncio.ensure_future(self._release_watch(held, block))
+                self._releases.add(release)
+                release.add_done_callback(self._releases.discard)
+
+        task = asyncio.create_task(watching())
         self._watches.add(task)
-        task.add_done_callback(self._watches.discard)
+        task.add_done_callback(done)
+
+    async def _release_watch(
+        self, held: contextlib.AsyncExitStack, block: _SharedBlock | None
+    ) -> None:
+        """Release what a background check cancelled before it started held."""
+        steps = [] if block is None else [functools.partial(self._leave_write, block)]
+        async with _cleanup(*steps), held:
+            pass
 
     async def _watching(
         self,
@@ -3121,25 +3239,27 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         Cancelled meanwhile, it still cancels them and waits until they have
         released their locks and logged out, then raises the cancellation.
         """
-        while self._watches:
+        while self._watches or self._releases:
             tasks = set(self._watches)
             if cancel:
                 await _run_to_completion(self._stop_watches(tasks))
-                continue
-            try:
-                await asyncio.wait(tasks)
-            except asyncio.CancelledError:
-                await _run_to_completion(self._stop_watches(tasks))
-                raise
+            else:
+                try:
+                    if tasks:
+                        await asyncio.wait(tasks)
+                except asyncio.CancelledError:
+                    await _run_to_completion(self._stop_watches(tasks))
+                    raise
+            if self._releases:
+                await _run_to_completion(asyncio.wait(set(self._releases)))
 
     @staticmethod
     async def _stop_watches(tasks: set[asyncio.Task[None]]) -> None:
         """Cancel background checks and wait until they are done."""
-        # A task cancelled before its first step would skip its clean-up.
-        await asyncio.sleep(0)
         for task in tasks:
             task.cancel()
-        await asyncio.wait(tasks)
+        if tasks:
+            await asyncio.wait(tasks)
 
     # -- whole zones ------------------------------------------------------------------
     @asynccontextmanager
@@ -3259,6 +3379,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             return {n: f for n in names if n in units and (f := needs(units[n]))}
 
         members, _ = await self._zone_members(zone)
+        self._take_over(members)
         async with contextlib.AsyncExitStack() as stack:
             for member in sorted(set(members)):
                 await stack.enter_async_context(self._unit_lock(member))
@@ -3859,7 +3980,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         whose call was cancelled after it was sent. Callers hold _unit_lock(unit).
         Space out writes per unit: the indoor units may store settings in memory
         with a limited number of writes. A change sent is counted (what: for on_write);
-        callers check the write budget before they settle.
+        its budget is checked just before it is sent (_Session.before_change).
         """
         wait = (
             self._last_write.get(unit, 0) + self.min_write_interval - time.monotonic()

@@ -875,6 +875,8 @@ def test_schedule_compare_refusals(
         run("schedule", "Always", "--enable", "--compare")
     with pytest.raises(SystemExit, match=r"2024-12-31 is in the past.*2025-01-01"):
         run("schedule", "Always", "--on", "2024-12-31", "--compare")
+    with pytest.raises(SystemExit, match=r"8 days after.*reaches 7 days ahead"):
+        run("schedule", "Always", "--on", "2025-01-09", "--compare")
     assert not any(r["screen"] in {102, 104} for r in itm.requests)
     itm.overview_reach = 2
     run("schedule", "Always", "--on", "2025-01-03", "--compare")

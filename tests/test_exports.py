@@ -284,6 +284,7 @@ async def test_backup_is_a_write(itm: FakeExportsITM) -> None:
         lambda c: c.export_point_list(date(2024, 11, 20), date(2024, 12, 19)),
         lambda c: c.export_setup(),
         lambda c: c.run_backup(),
+        lambda c: c.fetch_ppd(start=date(2024, 11, 20), end=date(2024, 12, 19)),
     ],
 )
 async def test_read_only_refuses_every_export(

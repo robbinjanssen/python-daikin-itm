@@ -35,6 +35,7 @@ READ_NAMES: Final = frozenset({"list_zones"})
 LEFT_OUT: Final = {
     "fetch_password_settings": "opens the password setting (menu button 33), "
     "never read on a real iTM yet",
+    "fetch_ppd": "makes the iTM run a PPD calculation (a job, refused read only)",
 }
 
 EXCLUDED: Final = {

@@ -107,33 +107,44 @@ async def test_lost_reply_counts(itm: FakeITM) -> None:
 
 
 async def test_daily_budget_refuses_before_anything_is_sent(itm: FakeITM) -> None:
-    """A spent budget refuses the next write to the unit before its login."""
+    """A spent budget refuses the next change to the unit before it is sent."""
     c = FakeClient(itm, max_writes_per_unit_per_day=2)
     await c.set_setpoint("1:1-04", 22)
     await c.set_setpoint("1:1-04", 21)
-    logins, sent = itm.logins, len(itm.requests)
     with pytest.raises(WriteBudgetExceeded) as caught:
         await c.set_setpoint("1:1-04", 24)
     assert isinstance(caught.value, ItmCommandError)
     assert (caught.value.name, caught.value.limit) == ("1:1-04", 2)
     assert caught.value.seconds == 86400
-    assert (itm.logins, len(itm.requests)) == (logins, sent)
     assert itm.units[1].setpoint == 21
+    assert c.writes_sent["1:1-04"] == 2
+    assert itm.session is None
     await c.set_setpoint("1:1-00", 22)
     c._write_times["1:1-04"][0] -= 86400
     assert c.recent_writes() == {"1:1-04": 1, "1:1-00": 1}
     assert confirmed(await c.set_setpoint("1:1-04", 24)).setpoint == 24
 
 
-async def test_budget_refuses_before_the_settle(itm: FakeITM) -> None:
-    """A spent budget refuses before the check of an earlier change logs in."""
+async def test_spent_budget_lets_a_write_that_sends_nothing_through(
+    itm: FakeITM,
+) -> None:
+    """The budget counts what is sent: a value the unit shows already is no write."""
+    c = FakeClient(itm, max_writes_per_unit_per_hour=1, verify_timeout=0)
+    await c.set_setpoint("1:1-04", 22)
+    shown = await c.set_setpoint("1:1-04", 22)
+    assert shown is not None
+    assert shown.setpoint == 22
+    assert c.writes_sent["1:1-04"] == 1
+
+
+async def test_budget_refuses_after_the_settle(itm: FakeITM) -> None:
+    """A spent budget refuses the change once the earlier one is checked."""
     c = FakeClient(itm, max_writes_per_unit_per_day=1, confirm_in_session=False)
     assert await c.set_setpoint("1:1-04", 22, confirm=False) is None
-    logins = itm.logins
     with pytest.raises(WriteBudgetExceeded):
         await c.set_setpoint("1:1-04", 21)
-    assert itm.logins == logins
-    assert "1:1-04" in c._unconfirmed
+    assert "1:1-04" not in c._unconfirmed
+    assert itm.units[1].setpoint == 22
 
 
 async def test_hourly_budget(itm: FakeITM) -> None:

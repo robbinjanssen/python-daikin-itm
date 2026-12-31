@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import pickle
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
@@ -737,3 +738,22 @@ def test_check_wrong_is_not_confirmed() -> None:
         check_wrong("program", ["name"], {"name": "old"})
     assert caught.value.last_seen == {"name": "old"}
     check_wrong("program", [], None)
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [TimeoutError("timed out"), aiohttp.ServerDisconnectedError()],
+    ids=["timeout", "disconnected"],
+)
+def test_errors_of_a_lost_reply_pickle(cause: BaseException) -> None:
+    """The errors made of two types at runtime pickle as the same two types."""
+    errors: list[BaseException] = [
+        WriteOutcomeUnknown.after("lost", cause),
+        NotConfirmed.after("not seen", cause, name="1:1-04", last_seen=None),
+    ]
+    for err in errors:
+        back = pickle.loads(pickle.dumps(err))  # noqa: S301 - our own bytes
+        assert type(back) is type(err)
+        assert isinstance(back, type(cause))
+        assert str(back) == str(err)
+    assert pickle.loads(pickle.dumps(errors[1])).name == "1:1-04"  # noqa: S301

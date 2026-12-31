@@ -39,66 +39,6 @@ Ver1.32.00; other firmware versions and iTM models may differ in details (see
 pip install python-daikin-itm
 ```
 
-## Changes
-
-Changes in behaviour since the previous release:
-
-- **Setpoints have decimals.** The iTM keeps setpoints in tenths of a degree
-  (its settings dialog's number input takes steps of 0.1 °C; seen on a real
-  iTM), while its operation panel offers and shows whole degrees only.
-  `Unit.setpoint` is now a `float` (was `int`): exact from the list view
-  (which no longer cuts it to a whole degree) and from
-  `fetch_unit(name, exact_setpoint=True)` (new), the panel's whole degree from
-  the icon view (20 for a unit at 20.5, as before). `set_setpoint` and
-  `apply(setpoint=...)` take a `float` and write a decimal through the
-  settings dialog; `set_setpoint` still sends a whole value through the panel,
-  except where the panel can't tell it from the unit's (see
-  [Setpoints](#setpoints)), and `apply` always uses the dialog. A value
-  between two of the dialog's steps raises `SetpointOutOfRange` instead of
-  being rounded, as does a setpoint limit between two steps (`ItmCommandError`).
-  `SetpointOutOfRange` for a unit now carries the dialog's range in its steps
-  (`allowed` as floats, new `step`) instead of the panel's whole degrees, also
-  for a whole value outside the panel's range (that goes through the dialog
-  now). A type checker may flag code that took `Unit.setpoint`, the
-  `set_setpoint` value or `SetpointOutOfRange.allowed` for an `int`; a subclass
-  that overrides `fetch_unit` needs the new keyword. `itm setpoint` takes
-  decimals. A zone's panel takes whole degrees only, so `set_zone_setpoint`
-  (and `itm control-zone --setpoint`) refuses a decimal (`NotOffered`).
-- **A dry run needs the same opt-in as the write.** A dry run of an experimental
-  write, or of a write behind its own allowance (`allow_service_change`,
-  `allow_network_change`, `allow_remote_change`, `allow_restart`,
-  `allow_leakage_check`, `allow_password_change`, `allow_safety_change`,
-  `allow_send`), now raises the same `ExperimentalError` or `ItmCommandError`
-  as the write, before anything is sent. A dry run still sends the steps before
-  the change (row selections, sub-screens, number entries, a service login), and
-  those are not validated either. On the command line `itm --dry-run` on such a
-  command needs `--experimental` or the `--allow-...` flag too. A dry run of a
-  validated write without an allowance needs nothing, inside `kept_session()`
-  as well (writes there need no opt-in of their own).
-- **`read_only` refuses the exports.** `export_history`, `export_energy_data`,
-  `export_point_list`, `export_setup`, `export_leakage_check_results` and
-  `fetch_leakage_check_results` make the iTM run a job and produce a file; a
-  read-only client (`itm --read-only`) now raises `ReadOnlyError` before
-  anything is sent, as it already did for `run_backup`. `itm check` takes its
-  reads from an allowlist (`fetch_*` and `list_zones`), so it never calls one.
-- **New, off by default: `pause_writes_on_version_change`.** After the iTM
-  reports another web UI version, every write raises `WritesPaused` (a dry run
-  too) before its change is sent, until `confirm_web_version()` or until the
-  iTM reports the version known before again; reads keep working. A write
-  after all of a write's check is paused as well: with `confirm=False` the
-  background check sends nothing and notes the error in `session_info`. See
-  [Web UI version](#web-ui-version).
-- **A write never sends a value the unit shows already, and never loses
-  one.** It leaves out what the unit shows (a zone write: the units that show
-  it; a zone whose units lack different things is now written unit by unit),
-  then reads what it left out in its login for `verify_timeout` (10 s), and
-  writes it after all, once, when another change on its way moves it
-  meanwhile. With `confirm=True` the call does that before it returns (up to
-  10 s more); with `confirm=False` it returns at once and a background task of
-  the client does it (`close()` cancels it, leaving `kept_session()` waits for
-  it). See
-  [Writes that change nothing](#writes-that-change-nothing).
-
 ## Datasets
 
 ### Unit
@@ -487,7 +427,7 @@ The other constructor arguments are keyword-only:
 | `confirm_timeout` | `30.0` | Seconds to wait for a read to show a change. |
 | `confirm_interval` | `2.0` | Seconds between those reads. |
 | `timeout` | `30.0` | Timeout of each HTTP request in seconds. |
-| `read_only` | `False` | Refuse every write, export and the backup with `ReadOnlyError` before anything is sent, for exploring or monitoring an iTM without any risk of changing it. |
+| `read_only` | `False` | Refuse every write, export, the backup and the PPD calculation (`fetch_ppd`) with `ReadOnlyError` before anything is sent, for exploring or monitoring an iTM without any risk of changing it. |
 | `allow_experimental` | `False` | Allow the writes not validated on a real iTM yet, see [Experimental functions](#experimental-functions). |
 | `other_client_timeout` | `60.0` | Seconds a call waits while another client in the same process uses the session of the same iTM and user, before it raises `SessionInUse`; `None` waits without limit. Counted from when the client began to wait, so its calls queued meanwhile fail together. See [Sessions](#sessions). |
 | `confirm_in_session` | `True` | Check a write in the login that made it: the write and the reads that confirm it take one login instead of one each. `False` logs in for every one of those reads. See [Writes and logins](#writes-and-logins). |
@@ -495,6 +435,7 @@ The other constructor arguments are keyword-only:
 | `max_writes_per_unit_per_hour` | `None` | Refuse a unit or zone write to a unit that had this many writes sent by this client in the last hour (`WriteBudgetExceeded`, nothing sent); `None`: no limit. See [Write budget](#write-budget). |
 | `max_writes_per_unit_per_day` | `None` | The same for the last 24 hours. |
 | `pause_writes_on_version_change` | `False` | Refuse every write with `WritesPaused` after the iTM reported another web UI version, until `confirm_web_version()`. See [Web UI version](#web-ui-version). |
+| `known_web_version` | `None` | The web UI version the iTM reported before (stored by the caller), sent at the first login; the same version is no change for `pause_writes_on_version_change`. `None`: the version this library was built against. See [Web UI version](#web-ui-version). |
 | `verify_timeout` | `10.0` | Seconds a write that left out what the unit showed already keeps reading it (at most `confirm_timeout`): with `confirm=True` before it returns, with `confirm=False` in the background after it returned at once; a value that moves away meanwhile is written after all, once. See [Writes that change nothing](#writes-that-change-nothing). |
 
 A few settings are attributes, which may be changed on a client at any time:
@@ -654,7 +595,8 @@ which costs no unit write, no spacing (`min_write_interval`) and no count:
   zone's panel with everything asked, as before, whenever an indoor unit lacks
   something: those points aren't compared.
 
-A value left out is never lost either. The iTM shows a change only once it
+A value left out is written after all when another change on its way moves
+it. The iTM shows a change only once it
 reached the unit, 3-8 s after it was sent, so another client's change sent
 just before may not show yet (seen on a real iTM: a remote lock changed by one
 account and asked back to its old value by another account a moment later was
@@ -667,23 +609,33 @@ once (only what it left out and what differs then; counted, spaced and
 refused by a spent budget like any write). It never writes a third time, so
 two clients that keep asking for different values can't loop.
 
+The check can't tell a change that was already on its way from one made after
+the write: a value set at the wall remote within `verify_timeout` after a write
+that left it out is written back once. A shorter `verify_timeout` narrows that
+window, but misses a change that takes longer to arrive.
+
 With `confirm=True` the call checks before it returns, and confirms a write
 after all: `NotConfirmed`, with the last read in `last_seen`, when it still
 doesn't hold; `NotConfirmed` with `last_seen` `None` when no read of the check
-gets an answer. Such a call takes `verify_timeout` longer (about five reads
+gets an answer after a part was sent. When nothing was sent and no read gets an
+answer, the call returns what the write read (it is logged). Such a call takes `verify_timeout` longer (about five reads
 with the defaults, each a POLLING and the panel or the dialog).
 
 With `confirm=False` the call returns at once (the part that differs sent, as
 before) and a background task of the client checks what it left out, the same
 way: it reads for no longer than `verify_timeout`, writes a value that moved
-after all, once, and ends. Meanwhile it holds the unit's lock (the next write
-to that unit waits for it) and the write's login (the client's other calls use
+after all, once, and ends. Meanwhile it holds the unit's lock and the write's
+login. A newer write to the unit (or to a zone it is in) takes over: the check
+stops at its next read and writes nothing after all, as the newer write is what
+is asked now, and the newer write doesn't wait out `verify_timeout`. A write
+after all already on its way is finished first. The task holds the write's
+login (the client's other calls use
 that login meanwhile, and the login ends once the task is done; a
 `shared_session()` or `kept_session()` opened meanwhile waits for it; inside
 `kept_session()` it uses the kept login). A write after all is not confirmed in
 the background: the next write to the unit checks it first, as after any
-`confirm=False` write. An error in the task (no read gets an answer, a spent
-budget, writes paused, a lost reply) is logged and noted in
+`confirm=False` write. An error in the task (no read gets an answer after a part
+was sent, a spent budget, writes paused, a lost reply) is logged and noted in
 `session_info.last_error`, never raised into another call; a part sent stays for
 the next write to check.
 `close()` (and leaving `async with ItmClient`) cancels a task still running and
@@ -756,9 +708,9 @@ once for each unit written, a change whose reply was lost
 (`WriteOutcomeUnknown`) counts, a write that changed nothing and a dry run
 don't. `on_write(unit, what)` is called for each. With
 `max_writes_per_unit_per_hour` or `max_writes_per_unit_per_day` a write to a unit
-that already had that many raises `WriteBudgetExceeded` before it logs in (a
-zone write: after reading its points, before its change, for the units it
-writes), also when it would have changed nothing; a warning is logged when a
+that already had that many raises `WriteBudgetExceeded` just before its change
+is sent (a zone write: for the units it writes); a write that would change
+nothing is not refused, as it sends nothing; a warning is logged when a
 unit reaches 80% of a budget. The counts are kept in memory, per client: other
 clients and other accounts writing to the same units are not counted. Both
 budgets are off by default. Tested against the simulated iTM only.
@@ -795,7 +747,7 @@ are the same iTM). Clients of other users or other iTMs don't wait for each
 other.
 
 - The calls of one client wait for each other without limit, as before. A call
-  that waits for another client raises `SessionInUse` (a `LoginRejected`)
+  that waits for another client raises `SessionInUse`
   once the client has waited `other_client_timeout` seconds (60 by default)
   for the other client, before anything is sent, instead of waiting for ever:
   for example when a task inside one client's block waits for a call of
@@ -955,7 +907,10 @@ tested against the simulated iTM only.
   a coordinator's polls and a service call's write share the one login. A
   `shared_session()` or `kept_session()` opened meanwhile joins it, with its
   rules. Leaving the block, also on an error or a cancellation, stops the
-  keep-alive and logs out.
+  keep-alive and logs out. So does `close()` while the block is still open
+  (with a warning); a call made in the block after that logs in again, without
+  a keep-alive. Close the client when you're done with it (Home Assistant:
+  when the config entry unloads), so its background checks end too.
 
 ### Administrator or normal web user
 
@@ -1022,9 +977,12 @@ change raises `WritesPaused` before its change is sent (a dry run too; the
 write whose own login found the change stops before its change), while reads
 keep working, until `client.confirm_web_version()` is called or the iTM
 reports the version known before again. To check a
-version the caller knew before (stored at setup, for example), set
-`client.web_version` to it before the first call: the same version is no
-change. `session_info.writes_paused` holds the versions (before, now) while
+version the caller knew before (stored at setup, for example), pass it as
+`ItmClient(..., known_web_version=...)`: the same version is no change. Without
+it every new client (every restart) pauses on firmware other than the one this
+library was built against. `client.confirm_web_version(version)` resumes only
+when the iTM still reports `version` (else `ValueError`), so a second update
+between a notice and its confirmation isn't approved unseen. `session_info.writes_paused` holds the versions (before, now) while
 writes are paused, for a repair notice. The check of a write that left out
 what the unit showed already (see
 [Writes that change nothing](#writes-that-change-nothing)) writes nothing after
@@ -1038,8 +996,8 @@ all while writes are paused: with `confirm=True` the call raises
 | :-------- | :---------- |
 | `ItmError` | Base class for everything this library raises. |
 | `ProtocolError` | A reply could not be decoded (not an iTM reply, or an unknown layout). |
-| `LoginRejected` | The iTM refused the login: wrong credentials, or this user is logged in elsewhere (the iTM allows one session per user). The iTM gives both the same reply ("Cannot log in", same timing; seen on a real iTM), so the two can't be told apart; neither locked the account, and the session already logged in survived. Catch `SessionInUse` before it, as it is a subclass. |
-| `SessionInUse` | Another client in this process kept the same iTM user's session longer than `other_client_timeout` (subclass of `LoginRejected`); nothing was sent. |
+| `LoginRejected` | The iTM refused the login: wrong credentials, or this user is logged in elsewhere (the iTM allows one session per user). The iTM gives both the same reply ("Cannot log in", same timing; seen on a real iTM), so the two can't be told apart; neither locked the account, and the session already logged in survived. |
+| `SessionInUse` | Another client in this process kept the same iTM user's session longer than `other_client_timeout`; nothing was sent, and the iTM was not asked. |
 | `SessionEnded` | The iTM ended the session (it answered with a LOGOUT update), e.g. because the token was stale. |
 | `VersionMismatch` | The iTM expects another web UI version string (subclass of `SessionEnded`); carries it in `.version`. |
 | `ItmCommandError` | The iTM answered a command with a dialog, the UI was not as expected, or a change was not confirmed in time. |

@@ -54,12 +54,13 @@ class LoginRejected(ItmError):  # noqa: N818 - public API name
     """
 
 
-class SessionInUse(LoginRejected):
+class SessionInUse(ItmError):  # noqa: N818 - public API name
     """Another client in this process kept the same user's session for too long.
 
     The clients of one iTM and user in a process take turns on its single session.
     Raised before anything is sent, once a call has waited ``other_client_timeout``
-    seconds for another client to be done.
+    seconds for another client to be done. Not a LoginRejected: the iTM was not
+    asked, and the credentials may well be right.
     """
 
 
@@ -381,21 +382,45 @@ _E = TypeVar("_E", bound=ItmCommandError)
 _COMBINED_TYPES: dict[tuple[type[BaseException], type[BaseException]], type] = {}
 
 
-def _combined(base: type[_E], cause: BaseException, msg: str) -> _E:
-    """Return an error of base and cause's type, with cause's attributes and notes."""
-    kind: type[_E]
-    if isinstance(cause, base):
-        kind = type(cause)
-    else:
-        key = (base, type(cause))
-        if key not in _COMBINED_TYPES:
-            _COMBINED_TYPES[key] = type(
-                base.__name__, (base, type(cause)), {"__module__": __name__}
-            )
-        kind = cast("type[_E]", _COMBINED_TYPES[key])
+def _combined_type(base: type[_E], cause: type[BaseException]) -> type[_E]:
+    """Return the subclass of base and of a transport error type, made once."""
+    key = (base, cause)
+    if key not in _COMBINED_TYPES:
+        _COMBINED_TYPES[key] = type(
+            base.__name__,
+            (base, cause),
+            {"__module__": __name__, "__reduce__": _reduce_combined},
+        )
+    return cast("type[_E]", _COMBINED_TYPES[key])
+
+
+def _new_combined(kind: type[_E], msg: str, state: dict[str, object]) -> _E:
     err = kind.__new__(kind, msg)
     Exception.__init__(err, msg)
-    err.__dict__.update(vars(cause))
+    err.__dict__.update(state)
+    return err
+
+
+def _reduce_combined(
+    self: BaseException,
+) -> tuple[object, tuple[object, ...]]:
+    """Pickle a combined error by its two parts: its class is made at runtime."""
+    base, cause = type(self).__bases__
+    msg = str(self.args[0]) if self.args else ""
+    return _restore_combined, (base, cause, msg, dict(vars(self)))
+
+
+def _restore_combined(
+    base: type[_E], cause: type[BaseException], msg: str, state: dict[str, object]
+) -> _E:
+    """Unpickle a combined error (see _reduce_combined)."""
+    return _new_combined(_combined_type(base, cause), msg, state)
+
+
+def _combined(base: type[_E], cause: BaseException, msg: str) -> _E:
+    """Return an error of base and cause's type, with cause's attributes and notes."""
+    kind = type(cause) if isinstance(cause, base) else _combined_type(base, type(cause))
+    err = _new_combined(kind, msg, vars(cause))
     if hasattr(cause, "__notes__"):
         err.__notes__ = list(cause.__notes__)
     if isinstance(cause, OSError) and isinstance(err, OSError):
