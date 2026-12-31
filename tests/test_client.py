@@ -161,6 +161,7 @@ async def test_setpoint_range_is_checked_as_read_while_writing(itm: FakeITM) -> 
     with pytest.raises(SetpointOutOfRange) as err:
         await client.set_setpoint("1:1-04", 20)
     assert (err.value.allowed[0], err.value.allowed[-1]) == (21, 24)
+    assert (err.value.low, err.value.high) == (21, 24)
 
 
 async def test_unknown_unit(itm: FakeITM) -> None:

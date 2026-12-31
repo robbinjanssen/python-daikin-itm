@@ -692,6 +692,20 @@ also when the unit has it already. `set_zone_setpoint` goes through the zone's
 panel and the members' panels, in whole degrees: a decimal is refused, and a
 member at 21.5 counts as having 21 (use `set_setpoint` for an exact value).
 
+A write through the dialog that changes nothing is not free: the client opens
+the dialog to see the value is there already, and its check (see
+[Writes that change nothing](#writes-that-change-nothing)) reads exactly, five
+requests more per read than a panel read. A caller that sends the same decimal
+setpoint over and over (an automation on every state change) pays for that
+each time; compare with the last read first.
+
+A write with `confirm=False` leaves a check behind, which the next write to the
+unit waits for. A read that shows the change drops it; for a dialog write only
+an exact read can (`fetch_units(view="list")` or `fetch_unit(name,
+exact_setpoint=True)`), since the panel doesn't show the decimal. A check older
+than `confirm_timeout` is read once instead of waited for, so a client that
+only reads the panel doesn't wait `confirm_timeout` before its next write.
+
 ### Write budget
 
 Daikin limits the control commands to one indoor unit to 7,000 a year (the
@@ -1007,7 +1021,7 @@ all while writes are paused: with `confirm=True` the call raises
 | `ExperimentalError` | A write not validated on a real iTM yet was asked without `allow_experimental=True`; nothing was sent. See [Experimental functions](#experimental-functions). |
 | `UnitStopped` | A setpoint for a stopped unit or zone, which the iTM would ignore (subclass of `ItmCommandError`); `.name` names it. The change was not sent. |
 | `NotOffered` | The unit or zone doesn't offer what was asked: a power state, an operation mode, fan speed control, a settings dialog option, a wall remote lock value, an airflow direction (subclass of `ItmCommandError`); `.value` is what was asked, `.options` what it offers (empty when it offers none), `.name` the unit or zone where known. Nothing was changed. |
-| `SetpointOutOfRange` | The unit does not accept the setpoint (subclass of `NotOffered`): outside the range, or between two steps of the settings dialog's number input. The allowed setpoints depend on the unit and its operation mode; the ones it accepts now are in `.allowed` (and `.options`): for a unit the dialog's range in its steps (`.step`, 0.1 as seen), for a zone the whole degrees its panel offers (`.step` `None`). |
+| `SetpointOutOfRange` | The unit does not accept the setpoint (subclass of `NotOffered`): outside the range, or between two steps of the settings dialog's number input. The allowed setpoints depend on the unit and its operation mode; the ones it accepts now are in `.allowed` (and `.options`): for a unit the dialog's range in its steps (`.step`, 0.1 as seen), for a zone the whole degrees its panel offers (`.step` `None`). `.low` and `.high` are the lowest and highest accepted either way (for a dialog whose step the client doesn't know, `.allowed` is just those two). |
 | `NotConfirmed` | A change was sent but the read-back doesn't show it (subclass of `ItmCommandError`), or a unit or zone write that found its change made already got no answer to its check: a unit or zone write after `confirm_timeout`, `set_unit_settings`, the setback, hardware and screensaver settings, and the menu writes that compare their read-back by name. `.last_seen` is the last read-back (a `Unit`, the zone's points by name, `UnitSettings` or the settings read; `None` when no read of a unit or zone write got an answer). When the last read of such a check got no answer, it is of that error's type as well (`TimeoutError`, the aiohttp error, `ProtocolError`), which is its `__cause__`, `.name` the unit, zone or setting. |
 | `WriteBudgetExceeded` | A unit had as many writes as `max_writes_per_unit_per_hour` or `max_writes_per_unit_per_day` allows (subclass of `ItmCommandError`); `.name` is the unit, `.limit` the budget and `.seconds` its window (3600 or 86400). Nothing was sent. See [Write budget](#write-budget). |
 | `WriteOutcomeUnknown` | The request that makes a change (the operation panel's commit, a settings dialog's or screen's OK or its Yes) was sent but its reply, or that of a later request of the call (its clean-up, the logout), was lost (subclass of `ItmCommandError`). The error is also of the transport error's own type (`TimeoutError`, the `aiohttp` error, `ProtocolError`), which is its `__cause__`, with its attributes (an HTTP error's `.status`), so an `except TimeoutError` still catches it. After a unit or zone write the next write to it first waits for the change to show. |

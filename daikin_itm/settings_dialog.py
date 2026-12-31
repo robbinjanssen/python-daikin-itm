@@ -324,7 +324,9 @@ class SettingsDialogMixin(SessionCore):
             return d.current
         if not d.in_range(value) or not d.on_step(value):
             await self._cancel_number(d)
-            raise SetpointOutOfRange(unit, value, d.allowed(), step=d.step)
+            raise SetpointOutOfRange(
+                unit, value, d.allowed(), step=d.step, low=d.low, high=d.high
+            )
         await self._enter_number(d, value, f"{unit}: setpoint")
         return None
 
@@ -347,14 +349,17 @@ class SettingsDialogMixin(SessionCore):
 
         Returns
         -------
-            The setpoint, None when the dialog offers none.
+            The setpoint, None when the dialog offers none or the iTM keeps its
+            control disabled (the caller keeps the panel's whole degree then).
 
         """
         await self.open_settings()
         async with _cleanup(lambda: self.close_settings(ok=False)):
             if not self.state.visible(ScreenID.SETTINGS, D_SETPOINT_CHECK):
                 return None
-            await self._tick_setpoint(unit)
+            await self.dialog_click(D_SETPOINT_CHECK, 1)
+            if self.state.get(ScreenID.SETTINGS, D_SETPOINT_BUTTON, "ENABLED") == 0:
+                return None
             d = await self._open_number(D_SETPOINT_BUTTON, f"{unit}: setpoint")
             await self._cancel_number(d)
             return d.current

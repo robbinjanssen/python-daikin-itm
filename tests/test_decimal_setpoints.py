@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 from typing import Any
 
 import pytest
@@ -272,3 +273,35 @@ def test_number_input_steps() -> None:
 def test_split_thousandths(value: float, parts: tuple[int, int]) -> None:
     """A number is split into whole and thousandths after rounding the total."""
     assert split_thousandths(value) == parts
+
+
+async def test_list_view_is_an_exact_read(itm: FakeITM) -> None:
+    """The list view shows the exact setpoint: it drops a dialog write's check."""
+    itm.units[1].setpoint = 21.5
+    c = FakeClient(itm)
+    assert await c.set_setpoint(RUNNING, 21, confirm=False) is None
+    assert RUNNING in c._unconfirmed
+    assert (await c.fetch_units(view="list"))[RUNNING].setpoint == 21
+    assert not c._unconfirmed
+
+
+async def test_stale_check_is_read_once(itm: FakeITM) -> None:
+    """A check older than confirm_timeout doesn't hold the next write up.
+
+    The setpoint moved meanwhile (a schedule): one read, a warning, and the
+    next write goes on instead of waiting out confirm_timeout.
+    """
+    itm.units[1].setpoint = 21.5
+    c = FakeClient(itm, confirm_timeout=2)
+    assert await c.set_setpoint(RUNNING, 21, confirm=False) is None
+    for _ in range(3):
+        await c.fetch_points()
+    assert RUNNING in c._unconfirmed
+    c._unconfirmed[RUNNING].made -= 3  # type: ignore[attr-defined]
+    itm.units[1].setpoint = 22.5
+    sent = len(itm.requests)
+    start = time.monotonic()
+    assert confirmed(await c.set_power(RUNNING, on=False)).running is False
+    assert time.monotonic() - start < 1.5
+    assert len(itm.requests) - sent < 60
+    assert not c._unconfirmed

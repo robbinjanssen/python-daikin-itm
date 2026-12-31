@@ -31,7 +31,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, Self, TypeAlias
+from typing import TYPE_CHECKING, Any, Protocol, Self, TypeAlias, cast
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -617,6 +617,15 @@ def _not_confirmed(
     if error is None:
         return NotConfirmed(msg, name=name, last_seen=last_seen)
     return NotConfirmed.after(msg, error, name=name, last_seen=last_seen)
+
+
+def _later(
+    func: Callable[..., Awaitable[_T]], *args: Any
+) -> functools.partial[Awaitable[_T]]:
+    """Return the check of a write, noting when it was made (for ItmClient._settle)."""
+    later = functools.partial(func, *args)
+    later.made = time.monotonic()  # type: ignore[attr-defined]
+    return later
 
 
 def _every(check: Callable[[Unit], bool]) -> Callable[[list[Unit]], bool]:
@@ -1749,7 +1758,10 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         async with self._session() as s:
             await s.open_zone(self.zone_path)
             if view == "list":
-                return await s.read_units_from_list()
+                listed = await s.read_units_from_list()
+                # The list view shows the exact setpoint.
+                self._seen(s, listed.values(), exact=True)
+                return listed
             units = await s.read_units()
             self._seen(s, units.values())
             return units
@@ -2361,7 +2373,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             "settings " + ", ".join(changes),
             change,
             (
-                functools.partial(self._confirm_settings, unit, changes),
+                _later(self._confirm_settings, unit, changes),
                 functools.partial(self.fetch_unit_settings, unit),
                 lambda r: not _settings_mismatch(r, changes),
             ),
@@ -2370,9 +2382,9 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         )
 
     async def _confirm_settings(
-        self, unit: str, changes: dict[str, Any]
+        self, unit: str, changes: dict[str, Any], seconds: float | None = None
     ) -> UnitSettings:
-        """Read a unit's settings until a change shows.
+        """Read a unit's settings until a change shows (seconds: as _until's).
 
         Like the other unit writes, the change takes a few seconds to reach the
         unit over the Daikin bus.
@@ -2380,6 +2392,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         checked = await self._until(
             functools.partial(self.fetch_unit_settings, unit),
             lambda r: not _settings_mismatch(r, changes),
+            seconds,
         )
         result, error = checked
         if result is None:
@@ -2873,11 +2886,18 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
                 return value, None
 
     async def _confirm(
-        self, unit: str, what: str, check: Callable[[Unit], bool]
+        self,
+        unit: str,
+        what: str,
+        check: Callable[[Unit], bool],
+        seconds: float | None = None,
     ) -> Unit:
-        """Read a unit until a change shows (its exact setpoint when check says so)."""
+        """Read a unit until a change shows (its exact setpoint when check says so).
+
+        seconds: as _until's.
+        """
         checked = await self._until(
-            functools.partial(self._read_shown, unit, check), check
+            functools.partial(self._read_shown, unit, check), check, seconds
         )
         u, error = checked
         if u is not None and check(u):
@@ -2949,14 +2969,22 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
 
         So the next change can't overtake it. Callers hold _unit_lock(unit). A change
         that never shows is logged, not raised: it belongs to an earlier call that
-        has already returned.
+        has already returned. A change made more than confirm_timeout ago has
+        reached the unit or never will: one read checks it, instead of waiting
+        out confirm_timeout again for a value something else changed meanwhile
+        (a schedule, the wall remote).
         """
         confirm = self._unconfirmed.pop(unit, None)
         if confirm is None:
             return
         self._forget(confirm)
+        made = getattr(confirm, "made", None)
+        stale = made is not None and time.monotonic() - made > self.confirm_timeout
         try:
-            await confirm()
+            if stale:
+                await cast("Callable[..., Awaitable[object]]", confirm)(seconds=0)
+            else:
+                await confirm()
         except ItmCommandError as err:
             _LOGGER.warning("%s", err)
 
@@ -3365,7 +3393,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         def check(u: Unit) -> bool:
             return not needs(u)
 
-        later = functools.partial(self._confirm_zone, zone, checked or what, check)
+        later = _later(self._confirm_zone, zone, checked or what, check)
         read = functools.partial(self.fetch_zone_units, zone)
         test = done or _every(check)
 
@@ -3478,16 +3506,20 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             return units
 
     async def _confirm_zone(
-        self, zone: str, what: str, check: Callable[[Unit], bool]
+        self,
+        zone: str,
+        what: str,
+        check: Callable[[Unit], bool],
+        seconds: float | None = None,
     ) -> dict[str, Unit]:
-        """Wait until every indoor unit in the zone shows a change."""
+        """Wait until every indoor unit of the zone shows a change (seconds: _until)."""
 
         def done(units: dict[str, Unit]) -> bool:
             indoor = [u for u in units.values() if u.kind is PointKind.INDOOR]
             return bool(indoor) and all(check(u) for u in indoor)
 
         checked = await self._until(
-            functools.partial(self.fetch_zone_units, zone), done
+            functools.partial(self.fetch_zone_units, zone), done, seconds
         )
         units, error = checked
         if units is not None and done(units):
@@ -3924,7 +3956,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
     ) -> _Check[Unit]:
         """Return how to check a write to a unit's power, mode, fan or setpoint."""
         return (
-            functools.partial(self._confirm, unit, what, check),
+            _later(self._confirm, unit, what, check),
             functools.partial(self._read_shown, unit, check),
             check,
         )

@@ -256,9 +256,11 @@ async def test_unit_settings_check_holds_the_unit_lock(itm: FakeITM) -> None:
     held: list[bool] = []
     check = c._confirm_settings
 
-    async def spy(unit: str, changes: dict[str, Any], **kw: Any) -> UnitSettings:
+    async def spy(
+        unit: str, changes: dict[str, Any], seconds: float | None = None
+    ) -> UnitSettings:
         held.append(c._unit_lock(unit).locked())
-        return await check(unit, changes, **kw)
+        return await check(unit, changes, seconds)
 
     c._confirm_settings = spy  # type: ignore[method-assign]
     assert await c.set_unit_settings(name, overtime=True) is not None

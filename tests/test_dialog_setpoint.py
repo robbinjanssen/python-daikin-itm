@@ -75,6 +75,7 @@ async def test_out_of_the_dialogs_range(itm: FakeITM) -> None:
         await c.set_setpoint(STOPPED, 40, when_stopped="dialog")
     assert caught.value.allowed == tuple(round(16 + n / 10, 1) for n in range(161))
     assert caught.value.step == 0.1
+    assert (caught.value.low, caught.value.high) == (16, 32)
     assert "16-32 in steps of 0.1" in str(caught.value)
     assert [r["event"] for r in _sent(itm, 7, 32)] == [2]
     assert not _sent(itm, 7, 5)
@@ -168,6 +169,23 @@ async def test_control_kept_disabled(itm: FakeITM) -> None:
     itm._setpoint_event = tick_only  # type: ignore[method-assign]
     with pytest.raises(ItmCommandError, match="keeps its control disabled"):
         await FakeClient(itm).set_setpoint(STOPPED, 22, when_stopped="dialog")
+    assert not _sent(itm, 7, 23)
+    assert itm.dialog is None
+
+
+async def test_exact_read_with_the_control_kept_disabled(itm: FakeITM) -> None:
+    """An exact read keeps the panel's value when the iTM disables the setpoint."""
+    real = itm._setpoint_event
+
+    def tick_only(ev: dict[str, Any]) -> list[Any]:
+        if ev["part"] == 19:
+            return [("UPDATE", 7, [], [(19, "CHECK_STATE", 1)])]
+        return real(ev)
+
+    itm._setpoint_event = tick_only  # type: ignore[method-assign]
+    c = FakeClient(itm)
+    unit = await c.fetch_unit(STOPPED, exact_setpoint=True)
+    assert unit.setpoint == (await c.fetch_unit(STOPPED)).setpoint
     assert not _sent(itm, 7, 23)
     assert itm.dialog is None
 
