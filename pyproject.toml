@@ -154,5 +154,5 @@ known-first-party = ["daikin_itm"]
 max-complexity = 25
 
 [build-system]
-requires = ["uv_build>=0.12.23,<0.13"]
+requires = ["uv_build>=0.14,<0.15"]
 build-backend = "uv_build"
