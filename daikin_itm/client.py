@@ -260,6 +260,14 @@ def _thermostat_units(s: _Session, wanted: list[str] | None) -> list[str]:
 # A read that checks a sent change and fails with one of these hasn't seen it yet.
 _NOT_SEEN_YET = (aiohttp.ClientError, TimeoutError, ProtocolError)
 
+
+def _is_unanswered(err: BaseException | None) -> bool:
+    """Tell whether err means the iTM gave no answer (an HTTP error is one)."""
+    return isinstance(err, (aiohttp.ClientError, TimeoutError)) and not isinstance(
+        err, aiohttp.ClientResponseError
+    )
+
+
 # The top level of the icon view. Most iTMs group the units in zones; pass the path
 # of zone names to them, see list_zones().
 DEFAULT_ZONE_PATH: tuple[str, ...] = ()
@@ -2382,9 +2390,16 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         )
 
     async def _confirm_settings(
-        self, unit: str, changes: dict[str, Any], seconds: float | None = None
+        self,
+        unit: str,
+        changes: dict[str, Any],
+        seconds: float | None = None,
+        *,
+        give_up: bool = False,
     ) -> UnitSettings:
-        """Read a unit's settings until a change shows (seconds: as _until's).
+        """Read a unit's settings until a change shows.
+
+        seconds and give_up: as _until's.
 
         Like the other unit writes, the change takes a few seconds to reach the
         unit over the Daikin bus.
@@ -2393,6 +2408,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             functools.partial(self.fetch_unit_settings, unit),
             lambda r: not _settings_mismatch(r, changes),
             seconds,
+            give_up=give_up,
         )
         result, error = checked
         if result is None:
@@ -2840,10 +2856,15 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         done: Callable[[_T], bool],
         seconds: float | None = None,
         stop: asyncio.Event | None = None,
+        *,
+        give_up: bool = False,
     ) -> tuple[_T | None, Exception | None]:
         """Read every confirm_interval until done, for up to seconds, or until stop.
 
         That is confirm_timeout unless given. Once stop is set no read is made.
+        With give_up, two reads in a row without any answer (the connection
+        fails, a timeout) end it too: the iTM can't be reached. One may be a
+        lost reply.
 
         A read that fails on its way (a transport error, a reply that can't be
         read) hasn't seen the change yet: the next one tries again, also in a
@@ -2864,6 +2885,7 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         seen: _T | None = None
         error: Exception | None = None
         first = True
+        unanswered = 0  # reads in a row
         while True:
             if stop is None:
                 await asyncio.sleep(self.confirm_interval)
@@ -2880,7 +2902,11 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
             except _NOT_SEEN_YET as err:
                 _LOGGER.debug("a check of a change got no answer: %r", err)
                 error = err
+                unanswered = unanswered + 1 if _is_unanswered(err) else 0
+                if give_up and unanswered > 1:
+                    return seen, error
                 continue
+            unanswered = 0
             seen, error = value, None
             if done(value):
                 return value, None
@@ -2891,13 +2917,18 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         what: str,
         check: Callable[[Unit], bool],
         seconds: float | None = None,
+        *,
+        give_up: bool = False,
     ) -> Unit:
         """Read a unit until a change shows (its exact setpoint when check says so).
 
-        seconds: as _until's.
+        seconds and give_up: as _until's.
         """
         checked = await self._until(
-            functools.partial(self._read_shown, unit, check), check, seconds
+            functools.partial(self._read_shown, unit, check),
+            check,
+            seconds,
+            give_up=give_up,
         )
         u, error = checked
         if u is not None and check(u):
@@ -2967,26 +2998,37 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
     async def _settle(self, unit: str) -> None:
         """Wait until an earlier unconfirmed change to this unit shows.
 
-        So the next change can't overtake it. Callers hold _unit_lock(unit). A change
-        that never shows is logged, not raised: it belongs to an earlier call that
-        has already returned. A change made more than confirm_timeout ago has
-        reached the unit or never will: one read checks it, instead of waiting
-        out confirm_timeout again for a value something else changed meanwhile
-        (a schedule, the wall remote).
+        So the next change can't overtake it. Callers hold _unit_lock(unit) and
+        have sent nothing yet. A change that never shows is logged, not raised:
+        it belongs to an earlier call that has already returned. A change made
+        more than confirm_timeout ago has reached the unit or never will: one
+        read checks it, instead of waiting out confirm_timeout again for a
+        value something else changed meanwhile (a schedule, the wall remote).
+
+        When the iTM can't be reached the next change can't be sent either: the
+        transport error is raised without waiting out confirm_timeout, and the
+        check is kept for the write after it.
         """
-        confirm = self._unconfirmed.pop(unit, None)
+        confirm = self._unconfirmed.get(unit)
         if confirm is None:
             return
+        units = [k for k, v in self._unconfirmed.items() if v is confirm]
         self._forget(confirm)
         made = getattr(confirm, "made", None)
         stale = made is not None and time.monotonic() - made > self.confirm_timeout
+        check = cast("Callable[..., Awaitable[object]]", confirm)
         try:
-            if stale:
-                await cast("Callable[..., Awaitable[object]]", confirm)(seconds=0)
-            else:
-                await confirm()
+            await check(seconds=0 if stale else None, give_up=True)
         except ItmCommandError as err:
-            _LOGGER.warning("%s", err)
+            cause = err.__cause__ if isinstance(err, NotConfirmed) else None
+            if stale or cause is None or not _is_unanswered(cause):
+                _LOGGER.warning("%s", err)
+                return
+        else:
+            return
+        for name in units:
+            self._unconfirmed.setdefault(name, confirm)
+        raise cause  # pylint: disable=raising-bad-type  # not None here
 
     def _take_over(self, units: Iterable[str]) -> None:
         """Stop the background checks of units: a newer write to them takes over.
@@ -3511,15 +3553,23 @@ class ItmClient(  # pylint: disable=too-many-instance-attributes,too-many-public
         what: str,
         check: Callable[[Unit], bool],
         seconds: float | None = None,
+        *,
+        give_up: bool = False,
     ) -> dict[str, Unit]:
-        """Wait until every indoor unit of the zone shows a change (seconds: _until)."""
+        """Wait until every indoor unit of the zone shows a change.
+
+        seconds and give_up: as _until's.
+        """
 
         def done(units: dict[str, Unit]) -> bool:
             indoor = [u for u in units.values() if u.kind is PointKind.INDOOR]
             return bool(indoor) and all(check(u) for u in indoor)
 
         checked = await self._until(
-            functools.partial(self.fetch_zone_units, zone), done, seconds
+            functools.partial(self.fetch_zone_units, zone),
+            done,
+            seconds,
+            give_up=give_up,
         )
         units, error = checked
         if units is not None and done(units):

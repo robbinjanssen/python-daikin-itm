@@ -497,8 +497,12 @@ write whose change was sent but whose reply was lost raises
 `WriteOutcomeUnknown`: the iTM may or may not have made the change, and the
 next write to the unit (or to the zone's units) first waits until it shows, as
 after `confirm=False`; so does the next write after a call cancelled once its
-change was sent. Read the unit before repeating such a write; a blind
-retry may spend a unit write for nothing.
+change was sent. When the iTM can't be reached meanwhile (two reads in a row
+without any answer), the next write raises that error (`TimeoutError`, the
+aiohttp error) instead of waiting out `confirm_timeout`: nothing of it was sent,
+and the write after it still waits for the earlier change. Read the unit before
+repeating a write with an unknown outcome; a blind retry may spend a unit write
+for nothing.
 
 ### Writes and logins
 
