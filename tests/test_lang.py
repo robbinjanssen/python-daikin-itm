@@ -301,7 +301,7 @@ def test_event_stop_setback_high_and_setpoint_mode(code: str) -> None:
         RemoteLock.FORBIDDEN,
         RemoteLock.FORBIDDEN,
     )
-    assert stop.extra == {}
+    assert not stop.extra
     assert parse(c["setback_high"]).power is PowerState.SETBACK_HIGH
     setpoint = parse(f"{c['setpoint_mode']}, 21.0°C")
     assert (setpoint.mode, setpoint.mode_label, setpoint.setpoint) == (
