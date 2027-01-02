@@ -6,7 +6,9 @@ from __future__ import annotations
 import dataclasses
 import functools
 import logging
+import time
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
 import aiohttp
 import pytest
@@ -257,10 +259,14 @@ async def test_unit_settings_check_holds_the_unit_lock(itm: FakeITM) -> None:
     check = c._confirm_settings
 
     async def spy(
-        unit: str, changes: dict[str, Any], seconds: float | None = None
+        unit: str,
+        changes: dict[str, Any],
+        seconds: float | None = None,
+        *,
+        give_up: bool = False,
     ) -> UnitSettings:
         held.append(c._unit_lock(unit).locked())
-        return await check(unit, changes, seconds)
+        return await check(unit, changes, seconds, give_up=give_up)
 
     c._confirm_settings = spy  # type: ignore[method-assign]
     assert await c.set_unit_settings(name, overtime=True) is not None
@@ -353,6 +359,51 @@ async def test_settle_survives_a_lost_reply(itm: FakeITM) -> None:
     assert confirmed(await c.set_setpoint("1:1-04", 21)).setpoint == 21
     assert len(itm.lost_replies) == 1
     assert itm.overlaps == 0
+
+
+@pytest.mark.parametrize(
+    "error", [aiohttp.ClientConnectionError("gone"), TimeoutError("gone")]
+)
+async def test_unreachable_itm_fails_the_next_write_at_once(
+    itm: FakeITM, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """An earlier change can't be checked: the error, not a wait; the check stays.
+
+    Once the iTM answers again, the next write waits for the earlier change first.
+    """
+    itm.latency_logins = 2
+    c = FakeClient(itm, confirm_timeout=5)
+    assert await c.set_setpoint("1:1-04", 22, confirm=False) is None
+    pending = c._unconfirmed["1:1-04"]
+    start = time.monotonic()
+    with monkeypatch.context() as gone:
+        gone.setattr(itm, "handle", MagicMock(side_effect=error))
+        with pytest.raises(type(error), match="gone") as caught:
+            await c.set_setpoint("1:1-04", 21)
+    assert time.monotonic() - start < 2
+    assert caught.value is error
+    assert c._unconfirmed == {"1:1-04": pending}
+    assert confirmed(await c.set_setpoint("1:1-04", 21)).setpoint == 21
+    assert not c._unconfirmed
+    assert itm.overlaps == 0
+
+
+async def test_unreachable_itm_keeps_the_check_of_every_member(
+    itm: FakeITM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zone write's check is kept for all its units, not only the one written."""
+    for u in itm.units:
+        u.running = False
+    c = _zone_client(itm, confirm_timeout=5)
+    await c.set_zone_power_state(ZONE, PowerState.ON, confirm=False)
+    pending = dict(c._unconfirmed)
+    assert len(pending) > 1
+    with monkeypatch.context() as gone:
+        error = aiohttp.ClientConnectionError("gone")
+        gone.setattr(itm, "handle", MagicMock(side_effect=error))
+        with pytest.raises(aiohttp.ClientConnectionError):
+            await c.set_setpoint(next(iter(pending)), 21)
+    assert c._unconfirmed == pending
 
 
 async def test_check_raises_at_once_on_a_refused_login(
